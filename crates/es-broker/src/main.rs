@@ -231,8 +231,49 @@ fn raise_fd_limit() {
     }
 }
 
+/// A duration as the flags take it: one or more `<number><unit>` terms,
+/// optionally separated by spaces — `30s`, `10m`, `1h30m`, `250ms`. Units:
+/// `ms`, `s`/`sec`, `m`/`min`, `h`/`hr`, `d`. It replaces `humantime`, which
+/// is unmaintained (RUSTSEC-2025-0014) and was used for these flags only.
 fn parse_duration(s: &str) -> Result<Duration, String> {
-    humantime::parse_duration(s).map_err(|e| format!("invalid duration '{}': {}", s, e))
+    let invalid = |why: &str| format!("invalid duration '{}': {}", s, why);
+    let mut rest = s.trim();
+    if rest.is_empty() {
+        return Err(invalid("empty"));
+    }
+    let mut total = Duration::ZERO;
+    while !rest.is_empty() {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return Err(invalid("expected a number"));
+        }
+        let value: u64 = rest[..digits]
+            .parse()
+            .map_err(|_| invalid("number out of range"))?;
+        rest = &rest[digits..];
+        let unit_len = rest.len()
+            - rest
+                .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                .len();
+        let unit = &rest[..unit_len];
+        rest = rest[unit_len..].trim_start();
+        let millis_per_unit: u64 = match unit {
+            "ms" => 1,
+            "s" | "sec" | "secs" => 1_000,
+            "m" | "min" | "mins" => 60_000,
+            "h" | "hr" | "hrs" => 3_600_000,
+            "d" => 86_400_000,
+            "" => return Err(invalid("missing unit (ms, s, m, h or d)")),
+            _ => return Err(invalid("unknown unit (ms, s, m, h or d)")),
+        };
+        let millis = value
+            .checked_mul(millis_per_unit)
+            .ok_or_else(|| invalid("too large"))?;
+        total = total
+            .checked_add(Duration::from_millis(millis))
+            .ok_or_else(|| invalid("too large"))?;
+    }
+    Ok(total)
 }
 
 #[tokio::main]
@@ -355,4 +396,28 @@ async fn main() -> Result<()> {
 
     handle.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::parse_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn parses_the_forms_the_flags_use() {
+        assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("10m"), Ok(Duration::from_secs(600)));
+        assert_eq!(parse_duration("1h30m"), Ok(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("1h 30m"), Ok(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("2d"), Ok(Duration::from_secs(172_800)));
+        assert_eq!(parse_duration("0s"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_read() {
+        for bad in ["", "30", "s", "10x", "1.5s", "-1s", "99999999999999999999s"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
 }

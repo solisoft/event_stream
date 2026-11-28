@@ -26,7 +26,6 @@ crc32fast = { workspace = true }
 dashmap = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
-humantime = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true }
 # `ring` is not a rustls default feature, and main.rs installs

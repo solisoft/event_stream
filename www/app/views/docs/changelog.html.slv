@@ -5,6 +5,16 @@
   <code>CHANGELOG.md</code> at the root of the repository.
 </p>
 
+<h2 id="v0-2-2">0.2.2 <small>2026-11-28</small></h2>
+<p>Dependency security fixes; no change in behaviour.</p>
+<ul>
+  <li><code>quinn-udp</code> and <code>url</code> move to the releases that fix their RustSec advisories.</li>
+  <li><code>humantime</code>, unmaintained, is gone: the broker reads its duration flags (<code>30s</code>,
+    <code>10m</code>, <code>1h30m</code>, <code>250ms</code>&hellip;) with a parser of its own, same units
+    (<code>ms</code>, <code>s</code>, <code>m</code>, <code>h</code>, <code>d</code>).</li>
+  <li>The lockfile is audited daily against the RustSec database.</li>
+</ul>
+
 <h2 id="v0-2-1">0.2.1 <small>2026-11-08</small></h2>
 <p>
   A security release: it fixes every finding of a second audit, and is the first release to ship everything merged

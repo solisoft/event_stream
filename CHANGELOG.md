@@ -3,6 +3,19 @@
 What changed in each release of `es`, newest first. The same notes are on the docs site at
 `/docs/changelog`.
 
+## 0.2.2 — 2026-11-28
+
+Dependency security fixes; no change in behaviour.
+
+- `quinn-udp` and `url` move to the releases that fix their RustSec advisories (semver-compatible
+  lockfile updates).
+- `humantime`, unmaintained (RUSTSEC-2025-0014), is gone: the broker's duration flags
+  (`--heartbeat-timeout 30s`, `10m`, `1h30m`, `250ms`…) are read by a small parser of its own, with
+  the same units (`ms`, `s`, `m`, `h`, `d`). CI's cargo-deny audit, red on it, passes again.
+- A daily GitHub Action (`.github/workflows/audit.yml`) runs `cargo audit --deny warnings` on the
+  lockfile and opens an issue when it fails.
+- Also since 0.2.1: the docs site has a 404 page and a roadmap.
+
 ## 0.2.1 — 2026-11-08
 
 A security release: it fixes every finding of a second audit, and is the first release to ship
