@@ -5,6 +5,16 @@
   <code>CHANGELOG.md</code> at the root of the repository.
 </p>
 
+<h2 id="v0-2-3">0.2.3 <small>2026-12-04</small></h2>
+<p>Dependency fixes and tests; no change in behaviour, except for a graceful shutdown on an early signal.</p>
+<ul>
+  <li><code>rustix</code> moves to 1.1.6 (1.1.4 was unsound) and <code>pin-project-lite</code> to 0.2.19
+    (0.2.17 was yanked).</li>
+  <li>The broker installs its signal handlers before it logs that it is listening, so a SIGTERM sent right
+    after that line shuts it down gracefully.</li>
+  <li>Test coverage rises from 80% to 93% of lines, and CI fails under 90%.</li>
+</ul>
+
 <h2 id="v0-2-2">0.2.2 <small>2026-11-28</small></h2>
 <p>Dependency security fixes; no change in behaviour.</p>
 <ul>

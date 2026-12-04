@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "es-broker"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "es-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "es-client"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "es-broker",
  "es-protocol",
@@ -454,14 +454,14 @@ dependencies = [
 
 [[package]]
 name = "es-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "es-tools"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",

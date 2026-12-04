@@ -3,6 +3,18 @@
 What changed in each release of `es`, newest first. The same notes are on the docs site at
 `/docs/changelog`.
 
+## 0.2.3 — 2026-12-04
+
+Dependency fixes and tests; no change in behaviour, except for a graceful shutdown on an early signal.
+
+- `rustix` moves to 1.1.6 (1.1.4 was unsound, RUSTSEC-2026-0486) and `pin-project-lite` to 0.2.19
+  (0.2.17 was yanked). The daily `cargo audit --deny warnings` passes again.
+- The broker installs its SIGINT/SIGTERM handlers before it logs that it is listening: a signal sent
+  right after that line shuts it down gracefully instead of killing it.
+- Test coverage rises from 80% to 93% of lines: every `es` subcommand, `es-tools dump`/`restore`
+  and the broker binary are exercised end to end. CI fails when line coverage drops under 90%
+  (`make coverage` runs the same check).
+
 ## 0.2.2 — 2026-11-28
 
 Dependency security fixes; no change in behaviour.
