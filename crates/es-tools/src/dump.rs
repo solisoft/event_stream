@@ -753,4 +753,469 @@ mod tests {
             .collect();
         assert!(stray.is_empty(), "temp files left behind: {stray:?}");
     }
+
+    /// One record as the broker writes it: length prefix, then offset,
+    /// timestamp, key (or -1), value and a CRC of everything before it.
+    fn record(offset: u64, key: Option<&[u8]>, value: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&offset.to_be_bytes());
+        body.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        match key {
+            Some(k) => {
+                body.extend_from_slice(&(k.len() as i32).to_be_bytes());
+                body.extend_from_slice(k);
+            }
+            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+        }
+        body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        body.extend_from_slice(value);
+        let crc = crc32fast::hash(&body);
+        body.extend_from_slice(&crc.to_be_bytes());
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// A record body (no length prefix, no CRC check) with the given fields,
+    /// for shapes `record` refuses to produce.
+    fn framed(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn read_err(bytes: Vec<u8>) -> String {
+        let mut c = io::Cursor::new(bytes);
+        read_record(&mut c).unwrap_err().to_string()
+    }
+
+    /// Names of the entries of a .tar.gz, in order.
+    fn archive_names(path: &Path) -> Vec<String> {
+        let gz = flate2::read::GzDecoder::new(File::open(path).unwrap());
+        tar::Archive::new(gz)
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn manifest_of(path: &Path) -> serde_json::Value {
+        let gz = flate2::read::GzDecoder::new(File::open(path).unwrap());
+        let mut ar = tar::Archive::new(gz);
+        let mut first = ar.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(first.path().unwrap().to_str(), Some("manifest.json"));
+        serde_json::from_reader(&mut first).unwrap()
+    }
+
+    /// A data dir with two topics, groups, schemas, the producer registry,
+    /// keys, and the clutter a broker leaves behind that is not backed up.
+    fn data_dir(root: &Path) -> PathBuf {
+        let d = root.join("data");
+        let seg = |t: &str, p: u32, base: u64| d.join(format!("topics/{t}/{p}/{base:020}"));
+        for t in ["orders", "audit"] {
+            fs::create_dir_all(d.join(format!("topics/{t}/0"))).unwrap();
+            fs::write(
+                d.join(format!("topics/{t}/topic.json")),
+                br#"{"partitions":1}"#,
+            )
+            .unwrap();
+        }
+        let mut log = record(0, Some(b"k"), b"v0");
+        log.extend(record(1, None, b"v1"));
+        fs::write(seg("orders", 0, 0).with_extension("log"), &log).unwrap();
+        fs::write(seg("orders", 0, 0).with_extension("index"), [0u8; 12]).unwrap();
+        // A later segment without its index: the log alone is archived.
+        fs::write(
+            d.join("topics/orders/0").join(segment_log_name(2)),
+            record(2, None, b"v2"),
+        )
+        .unwrap();
+        fs::write(seg("audit", 0, 0).with_extension("log"), b"").unwrap();
+        // Not segments: a compaction leftover and a non-numeric stem.
+        fs::write(
+            d.join("topics/orders/0/00000000000000000000.compact.tmp.1.log"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(d.join("topics/orders/0/notes.log"), b"x").unwrap();
+        // Not partitions, not topics.
+        fs::create_dir_all(d.join("topics/orders/lost+found")).unwrap();
+        fs::write(d.join("topics/orders/README"), b"x").unwrap();
+        fs::write(d.join("topics/stray-file"), b"x").unwrap();
+        fs::create_dir_all(d.join("groups")).unwrap();
+        fs::write(d.join("groups/g1.json"), b"{}").unwrap();
+        fs::write(d.join("groups/g1.json.tmp"), b"{}").unwrap();
+        fs::write(d.join("schemas.json"), b"{}").unwrap();
+        fs::write(d.join("producers.json"), b"{}").unwrap();
+        fs::write(d.join("producers.journal"), b"").unwrap();
+        fs::write(d.join("api_keys.json"), b"{\"keys\":[]}").unwrap();
+        fs::write(d.join("bootstrap.key"), b"esk_secret").unwrap();
+        d
+    }
+
+    #[test]
+    fn a_full_data_dir_is_archived_manifest_first_without_clutter() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = data_dir(dir.path());
+        let out = dir.path().join("b.tar.gz");
+        dump(d.to_str().unwrap(), out.to_str().unwrap(), None, true, true).unwrap();
+
+        let names = archive_names(&out);
+        assert_eq!(
+            names,
+            vec![
+                "manifest.json",
+                "topics/audit/topic.json",
+                "topics/orders/topic.json",
+                "groups/g1.json",
+                "schemas.json",
+                "producers.json",
+                "producers.journal",
+                "api_keys.json",
+                "topics/audit/0/00000000000000000000.log",
+                "topics/orders/0/00000000000000000000.log",
+                "topics/orders/0/00000000000000000000.index",
+                "topics/orders/0/00000000000000000002.log",
+            ]
+        );
+        let m = manifest_of(&out);
+        assert_eq!(m["version"], 1);
+        assert_eq!(m["topics"], serde_json::json!(["audit", "orders"]));
+        assert_eq!(m["includes_keys"], true);
+        // Two files per segment (an index is counted even when absent), seven
+        // metadata files and the manifest itself.
+        assert_eq!(m["file_count"], 3 * 2 + 7 + 1);
+    }
+
+    #[test]
+    fn a_topic_filter_keeps_only_the_named_topics() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = data_dir(dir.path());
+        let out = dir.path().join("b.tar.gz");
+        dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            Some(&["audit"]),
+            false,
+            false,
+        )
+        .unwrap();
+        let names = archive_names(&out);
+        assert!(names.contains(&"topics/audit/topic.json".to_string()));
+        assert!(!names.iter().any(|n| n.contains("orders")), "{names:?}");
+        assert!(!names.contains(&"api_keys.json".to_string()));
+        assert_eq!(manifest_of(&out)["topics"], serde_json::json!(["audit"]));
+        assert_eq!(manifest_of(&out)["includes_keys"], false);
+    }
+
+    #[test]
+    fn a_missing_data_dir_is_refused_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("b.tar.gz");
+        let missing = dir.path().join("nope");
+        let err = dump(
+            missing.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        // A file is not a data dir either.
+        fs::write(dir.path().join("f"), b"").unwrap();
+        let f = dir.path().join("f");
+        assert!(dump(
+            f.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            false
+        )
+        .is_err());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn an_empty_data_dir_still_yields_a_manifest_only_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("empty");
+        fs::create_dir(&d).unwrap();
+        let out = dir.path().join("b.tar.gz");
+        // --include-keys with no key file only warns.
+        dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(archive_names(&out), vec!["manifest.json"]);
+        assert_eq!(manifest_of(&out)["file_count"], 1);
+    }
+
+    #[test]
+    fn a_corrupt_segment_fails_verification_and_leaves_no_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = data_dir(dir.path());
+        let log = d.join("topics/orders/0").join(segment_log_name(0));
+        let mut bytes = fs::read(&log).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&log, &bytes).unwrap();
+        let out = dir.path().join("b.tar.gz");
+        let err = dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("crc mismatch"), "{err:#}");
+        assert!(!out.exists());
+        let stray: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(stray.is_empty(), "temp files left behind: {stray:?}");
+        // Without --verify the same data dir dumps fine.
+        dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_written_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("d");
+        fs::create_dir(&d).unwrap();
+        // Its directory does not exist.
+        let out = dir.path().join("missing/b.tar.gz");
+        let err = dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("create output file"), "{err:#}");
+        // It names no file.
+        let out = dir.path().join("x/..");
+        let err = dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("has no file name"), "{err}");
+        // It is a directory: the archive is written, the rename refused, and
+        // the temp file removed.
+        let out = dir.path().join("taken");
+        fs::create_dir_all(out.join("inside")).unwrap();
+        let err = dump(
+            d.to_str().unwrap(),
+            out.to_str().unwrap(),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("move archive into place"),
+            "{err:#}"
+        );
+        assert!(out.join("inside").is_dir());
+        let stray: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(stray.is_empty(), "temp files left behind: {stray:?}");
+    }
+
+    /// Retention or compaction can delete a segment between discovery and the
+    /// copy: the dump goes on without it.
+    #[test]
+    fn a_segment_that_vanished_mid_dump_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone.log");
+        let mut buf = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut buf);
+            assert!(!add_file_to_tar(&mut tar, &gone, "gone.log").unwrap());
+            tar.finish().unwrap();
+        }
+
+        let entries = DiscoveredFiles {
+            topics: BTreeSet::from(["t".to_string()]),
+            log_files: vec![LogEntry {
+                path: gone.clone(),
+                index_path: dir.path().join("gone.index"),
+            }],
+            metadata_files: Vec::new(),
+        };
+        let manifest = Manifest {
+            version: 1,
+            created_at_ms: 0,
+            broker_version: "test".into(),
+            topics: vec!["t".into()],
+            includes_keys: false,
+            file_count: 3,
+            total_bytes: 0,
+        };
+        let out = dir.path().join("b.tar.gz");
+        let f = File::create(&out).unwrap();
+        write_archive(f, &manifest, &entries, dir.path(), false).unwrap();
+        assert_eq!(archive_names(&out), vec!["manifest.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_fails_the_dump() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("secret.json");
+        fs::write(&src, b"{}").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&src).is_ok() {
+            // Running as root: permissions do not apply.
+            return;
+        }
+        let mut tar = tar::Builder::new(Vec::new());
+        let err = add_file_to_tar(&mut tar, &src, "secret.json").unwrap_err();
+        assert!(format!("{err:#}").contains("Permission denied"), "{err:#}");
+    }
+
+    #[test]
+    fn verification_accepts_good_segments_and_a_torn_length_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(segment_log_name(0));
+        let mut log = record(0, Some(b"key"), b"value");
+        log.extend(record(1, None, b""));
+        fs::write(&p, &log).unwrap();
+        verify_segment(&p).unwrap();
+        // Two bytes of a third record's length: a write cut short.
+        log.extend([0, 0]);
+        fs::write(&p, &log).unwrap();
+        verify_segment(&p).unwrap();
+        fs::write(&p, b"").unwrap();
+        verify_segment(&p).unwrap();
+    }
+
+    #[test]
+    fn verification_reports_where_a_segment_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(segment_log_name(0));
+        let mut log = record(0, None, b"ok");
+        let at = log.len();
+        let mut bad = record(1, None, b"bad");
+        bad[10] ^= 1;
+        log.extend(bad);
+        fs::write(&p, &log).unwrap();
+        let err = verify_segment(&p).unwrap_err().to_string();
+        assert!(err.contains(&format!("corrupted at byte {at}")), "{err}");
+        assert!(err.contains("crc mismatch"), "{err}");
+
+        // A record whose body runs past the end of the file.
+        let mut log = record(0, None, b"ok");
+        log.extend(&record(1, None, b"cut")[..10]);
+        fs::write(&p, &log).unwrap();
+        let err = verify_segment(&p).unwrap_err().to_string();
+        assert!(err.contains("truncated record"), "{err}");
+
+        let err = verify_segment(&dir.path().join("missing.log")).unwrap_err();
+        assert!(format!("{err:#}").contains("for verification"), "{err:#}");
+    }
+
+    #[test]
+    fn malformed_records_are_named_precisely() {
+        let r = read_record(&mut io::Cursor::new(record(7, Some(b"k"), b"v"))).unwrap();
+        assert_eq!(r.offset, 7);
+        assert_eq!(read_err(Vec::new()), "eof");
+
+        // Below the smallest possible body, and above the cap.
+        assert!(read_err(framed(&[0; 27])).contains("body_len below minimum"));
+        let huge = ((MAX_RECORD_BODY_BYTES + 1) as u32).to_be_bytes().to_vec();
+        assert!(read_err(huge).contains("body_len exceeds maximum"));
+
+        // The body is shorter than its length says; the reader is rewound.
+        let mut c = io::Cursor::new(framed(&[0; 40])[..30].to_vec());
+        let e = read_record(&mut c).unwrap_err();
+        assert!(matches!(e, RecordErr::Truncated { at: 0 }), "{e}");
+        assert_eq!(c.position(), 0);
+
+        let body = |key_len: i32, rest: &[u8]| {
+            let mut b = vec![0u8; 16];
+            b.extend_from_slice(&key_len.to_be_bytes());
+            b.extend_from_slice(rest);
+            framed(&b)
+        };
+        assert!(read_err(body(-2, &[0; 8])).contains("key_len negative != -1"));
+        // A key longer than the body.
+        assert!(read_err(body(100, &[0; 8])).contains("truncated record at byte 0"));
+        // A key that leaves no room for the value length.
+        assert!(read_err(body(6, &[0; 8])).contains("truncated record at byte 0"));
+        // A value length that does not account for the rest of the body.
+        let mut rest = 9u32.to_be_bytes().to_vec();
+        rest.extend([0; 4]);
+        assert!(read_err(body(-1, &rest)).contains("value_len does not match"));
+    }
+
+    /// A reader that serves `data`, then fails with a non-EOF error.
+    struct Failing {
+        data: io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.data.read(buf)? {
+                0 => Err(io::Error::other("disk on fire")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl Seek for Failing {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.data.seek(pos)
+        }
+    }
+
+    #[test]
+    fn io_errors_while_reading_a_record_are_reported_as_such() {
+        let mut r = Failing {
+            data: io::Cursor::new(Vec::new()),
+        };
+        let e = read_record(&mut r).unwrap_err();
+        assert!(matches!(e, RecordErr::Io(_)));
+        assert_eq!(e.to_string(), "io: disk on fire");
+
+        let mut r = Failing {
+            data: io::Cursor::new(framed(&[0; 40])[..10].to_vec()),
+        };
+        let e = read_record(&mut r).unwrap_err();
+        assert_eq!(e.to_string(), "io: disk on fire");
+    }
+
+    #[test]
+    fn segment_names_are_zero_padded_offsets() {
+        assert_eq!(segment_log_name(42), "00000000000000000042.log");
+        assert_eq!(segment_index_name(42), "00000000000000000042.index");
+        assert_eq!(timestamp_from_systime(UNIX_EPOCH), Some(0));
+        assert_eq!(
+            timestamp_from_systime(UNIX_EPOCH - std::time::Duration::from_secs(1)),
+            None
+        );
+    }
 }
