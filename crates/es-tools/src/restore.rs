@@ -912,4 +912,320 @@ mod tests {
         assert!(super::create_staging_dir(&dir.path().join("missing/x"), "data").is_err());
         assert!(!dir.path().join("missing").exists());
     }
+
+    fn manifest(version: u32, total_bytes: u64) -> Vec<u8> {
+        serde_json::json!({
+            "version": version, "created_at_ms": 1_700_000_000_123u64,
+            "broker_version": "test", "topics": [], "includes_keys": false,
+            "file_count": 1, "total_bytes": total_bytes,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// Append one tar entry by hand: `path` written raw (so `..` and absolute
+    /// paths survive), `size` declared independently of `data` (so an entry
+    /// can claim more than the archive holds).
+    fn raw_entry(out: &mut Vec<u8>, path: &str, kind: tar::EntryType, size: u64, data: &[u8]) {
+        let mut h = tar::Header::new_gnu();
+        h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+        if kind == tar::EntryType::Symlink {
+            h.as_old_mut().linkname[..4].copy_from_slice(b"/etc");
+        }
+        h.set_entry_type(kind);
+        h.set_size(size);
+        h.set_mode(0o777);
+        h.set_cksum();
+        out.extend_from_slice(h.as_bytes());
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(512), 0);
+    }
+
+    fn file(out: &mut Vec<u8>, path: &str, data: &[u8]) {
+        raw_entry(out, path, tar::EntryType::Regular, data.len() as u64, data);
+    }
+
+    /// Gzip `tar_bytes` into `dir/raw.tar.gz`.
+    fn gz(dir: &Path, tar_bytes: &[u8]) -> std::path::PathBuf {
+        use std::io::Write;
+        let out = dir.join("raw.tar.gz");
+        let mut e = flate2::write::GzEncoder::new(
+            std::fs::File::create(&out).unwrap(),
+            flate2::Compression::fast(),
+        );
+        e.write_all(tar_bytes).unwrap();
+        e.finish().unwrap();
+        out
+    }
+
+    /// Restore raw tar bytes into a fresh `dst`; the restore must fail with
+    /// `expect` in its message and leave neither `dst` nor staging behind.
+    fn refused(tar_bytes: &[u8], expect: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = gz(dir.path(), tar_bytes);
+        let dst = dir.path().join("dst");
+        let r = super::restore(
+            a.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            &RestoreOptions::default(),
+        );
+        let msg = format!("{:#}", r.unwrap_err());
+        assert!(msg.contains(expect), "expected {expect:?} in {msg:?}");
+        assert!(!dst.exists());
+        assert!(leftovers(dir.path()).is_empty(), "staging removed");
+    }
+
+    #[test]
+    fn a_non_empty_data_dir_is_kept_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("schemas.json"), b"precious").unwrap();
+        let a = archive(
+            dir.path(),
+            false,
+            1 << 20,
+            &[("schemas.json", Some(b"new"))],
+        );
+        let err = super::restore(
+            a.to_str().unwrap(),
+            data.to_str().unwrap(),
+            &RestoreOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Use --force"), "{err}");
+        assert_eq!(
+            std::fs::read(data.join("schemas.json")).unwrap(),
+            b"precious"
+        );
+    }
+
+    #[test]
+    fn force_moves_the_old_data_aside_and_never_deletes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("schemas.json"), b"old").unwrap();
+        let a = archive(
+            dir.path(),
+            false,
+            1 << 20,
+            &[("schemas.json", Some(b"new"))],
+        );
+        let force = RestoreOptions {
+            force: true,
+            ..Default::default()
+        };
+        super::restore(a.to_str().unwrap(), data.to_str().unwrap(), &force).unwrap();
+        assert_eq!(std::fs::read(data.join("schemas.json")).unwrap(), b"new");
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("data.pre-restore-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(
+            std::fs::read(aside[0].join("schemas.json")).unwrap(),
+            b"old"
+        );
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_empty_data_dir_is_replaced_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let a = archive(dir.path(), false, 1 << 20, &[("schemas.json", Some(b"{}"))]);
+        super::restore(
+            a.to_str().unwrap(),
+            data.to_str().unwrap(),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(data.join("schemas.json")).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn an_archive_must_start_with_a_supported_manifest() {
+        let mut t = Vec::new();
+        file(&mut t, "schemas.json", b"{}");
+        file(&mut t, "manifest.json", &manifest(1, 1 << 20));
+        refused(&t, "does not start with manifest.json");
+
+        let mut t = Vec::new();
+        raw_entry(
+            &mut t,
+            "manifest.json",
+            tar::EntryType::Regular,
+            2 << 20,
+            b"",
+        );
+        refused(&t, "manifest.json is implausibly large");
+
+        let mut t = Vec::new();
+        file(&mut t, "manifest.json", b"{\"version\":");
+        refused(&t, "parse manifest.json");
+
+        let mut t = Vec::new();
+        file(&mut t, "manifest.json", &manifest(2, 1 << 20));
+        refused(&t, "unsupported backup version 2");
+
+        // A well-formed archive with nothing in it.
+        refused(&[0u8; 1024], "does not contain a manifest.json");
+    }
+
+    #[test]
+    fn entries_outside_the_broker_layout_are_skipped() {
+        let mut t = Vec::new();
+        file(&mut t, "manifest.json", &manifest(1, 1 << 20));
+        raw_entry(&mut t, "topics", tar::EntryType::Symlink, 0, b"");
+        file(&mut t, "../escaped.json", b"x");
+        file(&mut t, "/tmp/absolute.json", b"x");
+        file(&mut t, "bootstrap.key", b"esk_planted");
+        file(&mut t, "api_keys.json", b"{\"keys\":[]}");
+        raw_entry(&mut t, "evil", tar::EntryType::Directory, 0, b"");
+        file(&mut t, "groups/g.json", b"{}");
+        t.extend_from_slice(&[0u8; 1024]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = gz(dir.path(), &t);
+        let dst = dir.path().join("dst");
+        super::restore(
+            a.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        let mut got: Vec<_> = std::fs::read_dir(&dst)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        got.sort();
+        assert_eq!(got, vec!["groups"]);
+        assert!(dst.join("groups/g.json").is_file());
+        assert!(!dir.path().join("escaped.json").exists());
+    }
+
+    #[test]
+    fn oversized_and_truncated_entries_are_refused() {
+        // A topic.json past 1 MiB is refused before a byte of it is read.
+        let mut t = Vec::new();
+        file(&mut t, "manifest.json", &manifest(1, u64::MAX));
+        raw_entry(
+            &mut t,
+            "topics/t/topic.json",
+            tar::EntryType::Regular,
+            2 << 20,
+            b"",
+        );
+        refused(&t, "'topics/t/topic.json' is implausibly large");
+
+        // More than the manifest declared, past the slack for live growth.
+        let mut t = Vec::new();
+        file(&mut t, "manifest.json", &manifest(1, 0));
+        raw_entry(
+            &mut t,
+            "schemas.json",
+            tar::EntryType::Regular,
+            super::SIZE_SLACK_BYTES + 1,
+            b"",
+        );
+        refused(&t, "more data than its manifest declares");
+
+        // An entry that claims more bytes than the archive holds.
+        let mut t = Vec::new();
+        file(&mut t, "manifest.json", &manifest(1, 1 << 20));
+        raw_entry(&mut t, "schemas.json", tar::EntryType::Regular, 4096, b"{}");
+        refused(&t, "archive truncated inside 'schemas.json'");
+    }
+
+    #[test]
+    fn topic_configs_are_checked_like_the_broker_does() {
+        use super::parse_topic_meta;
+        let ok = |s: &str| parse_topic_meta(s.as_bytes()).unwrap().partitions;
+        assert_eq!(ok(r#"{"partitions":3}"#), 3);
+        assert_eq!(
+            ok(r#"{"partitions":1,"config":{"segment_bytes":128,"cleanup_policy":"compact"}}"#),
+            1
+        );
+        assert_eq!(
+            ok(r#"{"partitions":1,"config":{"cleanup_policy":"compact,delete"}}"#),
+            1
+        );
+        let err = |s: &str| format!("{:#}", parse_topic_meta(s.as_bytes()).unwrap_err());
+        assert!(
+            err(r#"{"partitions":1,"config":{"cleanup_policy":"keep"}}"#)
+                .contains("unknown cleanup_policy 'keep'")
+        );
+        assert!(
+            err(r#"{"partitions":1,"config":{"segment_bytes":2199023255553}}"#)
+                .contains("segment_bytes")
+        );
+        assert!(err(r#"{"partitions":0}"#).contains("between 1 and 10000"));
+        assert!(err("[]").contains("parse topic.json"));
+    }
+
+    #[test]
+    fn layout_checks_ignore_current_dir_components_and_odd_names() {
+        use super::{is_allowed, is_key_file, valid_name};
+        assert!(is_key_file(Path::new("./api_keys.json")));
+        assert!(!is_key_file(Path::new("groups/api_keys.json")));
+        assert!(!is_key_file(Path::new("")));
+
+        assert!(is_allowed(Path::new("./groups/g.json"), false, false));
+        assert!(is_allowed(Path::new("producers.journal.old"), false, false));
+        for d in ["topics", "groups", "topics/t", "topics/t/0", "./topics/t"] {
+            assert!(is_allowed(Path::new(d), true, false), "{d}");
+        }
+        for d in ["evil", "topics/t/x", "topics/t/0/deeper", "groups/g"] {
+            assert!(!is_allowed(Path::new(d), true, false), "{d}");
+        }
+        for f in [
+            "topics/t/0/noext",
+            "topics/t/0/0.log",
+            "topics/t/0/0000000000000000000x.log",
+            "topics/t/0/00000000000000000000.txt",
+            "topics/t/x/00000000000000000000.log",
+            "groups/.json",
+            "groups/g.txt",
+            "topics/t/meta.json",
+        ] {
+            assert!(!is_allowed(Path::new(f), false, true), "{f}");
+        }
+        assert!(is_allowed(
+            Path::new("topics/t/0/00000000000000000000.index"),
+            false,
+            false
+        ));
+
+        assert!(valid_name("a.b-c_D9"));
+        for bad in ["", ".", "..", "a b", "a/b", "é"] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+        assert!(!valid_name(&"x".repeat(201)));
+    }
+
+    #[test]
+    fn backup_times_print_as_utc() {
+        assert_eq!(super::humantime_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            super::humantime_ms(1_700_000_000_123),
+            "2023-11-14T22:13:20.123Z"
+        );
+        // A leap day, and a date in January (month rolls into the next year).
+        assert_eq!(
+            super::humantime_ms(951_782_400_000),
+            "2000-02-29T00:00:00.000Z"
+        );
+        assert_eq!(
+            super::humantime_ms(1_704_067_199_999),
+            "2023-12-31T23:59:59.999Z"
+        );
+    }
 }

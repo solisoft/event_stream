@@ -118,6 +118,7 @@ See `.claude/plans/i-want-a-basic-rippling-glade.md` for the full build log, inc
 make build         # cargo build --release
 make demo          # end-to-end smoke (`DEMO OK` on success)
 make test          # full test suite
+make coverage      # line coverage (cargo-llvm-cov); fails under 90%
 make run-broker    # release broker on :9000
 
 cargo test --release --test bench -- --ignored --nocapture  # throughput bench

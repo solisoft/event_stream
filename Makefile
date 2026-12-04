@@ -1,4 +1,4 @@
-.PHONY: build run-broker demo test lint fmt check audit clean
+.PHONY: build run-broker demo test coverage lint fmt check audit clean
 
 build:
 	cargo build --release
@@ -11,6 +11,10 @@ demo: build
 
 test:
 	cargo test --workspace
+
+# Needs cargo-llvm-cov and the llvm-tools-preview component; CI fails under 90%.
+coverage:
+	cargo llvm-cov --workspace --summary-only --fail-under-lines 90
 
 fmt:
 	cargo fmt --all
