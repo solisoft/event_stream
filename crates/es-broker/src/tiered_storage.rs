@@ -203,4 +203,34 @@ mod tests {
         // Purging what is not there is not an error.
         s.purge_topic("never").unwrap();
     }
+
+    #[test]
+    fn an_offloaded_segment_comes_back_until_it_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let s = LocalTieredStore::new(root.path().to_path_buf());
+        let src = tempfile::tempdir().unwrap();
+        let log = src.path().join("a.log");
+        let idx = src.path().join("a.index");
+        std::fs::write(&log, b"log").unwrap();
+        std::fs::write(&idx, b"idx").unwrap();
+        s.offload("t", 2, 40, &log, &idx).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        s.retrieve("t", 2, 40, dest.path()).unwrap();
+        let got: Vec<Vec<u8>> = std::fs::read_dir(dest.path())
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&b"log".to_vec()) && got.contains(&b"idx".to_vec()));
+
+        let err = s.retrieve("t", 2, 41, dest.path()).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+
+        s.delete_remote("t", 2, 40).unwrap();
+        assert!(s.list_remote("t", 2).unwrap().is_empty());
+        assert!(s.retrieve("t", 2, 40, dest.path()).is_err());
+        // Deleting it again is not an error.
+        s.delete_remote("t", 2, 40).unwrap();
+    }
 }

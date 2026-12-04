@@ -706,4 +706,131 @@ mod tests {
             DedupeOutcome::Duplicate { prev_offset: 7 }
         );
     }
+
+    #[test]
+    fn a_sequence_older_than_the_window_is_too_low() {
+        let mut st = ProducerState::default();
+        for s in 0..(WINDOW as i64 + 10) {
+            st.record("t", 0, s, s as u64);
+        }
+        assert_eq!(
+            st.check("t", 0, 3),
+            DedupeOutcome::SequenceTooLow {
+                last_seen: WINDOW as i64 + 9
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_producer_ids_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        for id in [String::new(), "p".repeat(201), "a/b".into(), "é".into()] {
+            assert!(
+                matches!(reg.admit(&id, "k", true).await, Err(AdmitError::Invalid(_))),
+                "{id:?}"
+            );
+        }
+        assert!(reg.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_key_cannot_claim_more_than_its_share_of_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        for i in 0..MAX_PRODUCERS_PER_KEY {
+            drop(reg.admit(&format!("p{i}"), "greedy", true).await.unwrap());
+        }
+        let err = reg.admit("one-more", "greedy", true).await.err().unwrap();
+        assert!(matches!(err, AdmitError::Limit(_)), "{err}");
+        // Another key is not affected, and ids already held still work.
+        drop(reg.admit("one-more", "modest", true).await.unwrap());
+        drop(reg.admit("p0", "greedy", false).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn revoking_an_unknown_producer_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        let err = reg.revoke("ghost").await.unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn idle_producers_expire_and_free_their_owners_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        drop(reg.admit("p1", "k", true).await.unwrap());
+        drop(reg.admit("p2", "k", true).await.unwrap());
+        assert_eq!(reg.expire(Duration::from_secs(3600)).await, 0);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(reg.expire(Duration::from_millis(1)).await, 2);
+        assert!(reg.list().await.is_empty());
+        assert_eq!(reg.per_owner.get("k").map(|c| *c), Some(0));
+        assert!(reg.dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn state_from_before_ownership_is_claimed_by_its_first_user() {
+        let dir = tempfile::tempdir().unwrap();
+        // An old snapshot: no owner, no last-use time, no recent window.
+        std::fs::write(
+            dir.path().join("producers.json"),
+            br#"{"producers":[{"producer_id":"legacy","partitions":[
+                {"topic":"t","partition":0,"last_seen_sequence":9,"last_offset":90}]}]}"#,
+        )
+        .unwrap();
+        // And a journal whose last line was torn by a crash.
+        std::fs::write(
+            dir.path().join("producers.journal"),
+            b"{\"p\":\"j\",\"o\":\"k\",\"t\":\"t\",\"n\":0,\"s\":1,\"f\":1}\n{\"p\":\"j\",\"o",
+        )
+        .unwrap();
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(reg.list().await.len(), 2);
+
+        let g = reg.admit("legacy", "first", true).await.unwrap();
+        // The last sequence is still recognised without a recent window.
+        assert_eq!(
+            g.check("t", 0, 9),
+            DedupeOutcome::Duplicate { prev_offset: 90 }
+        );
+        drop(g);
+        assert!(matches!(
+            reg.admit("legacy", "second", true).await,
+            Err(AdmitError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_snapshot_stops_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("producers.json"), b"[").unwrap();
+        assert!(ProducerRegistry::open(dir.path().to_path_buf()).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("producers.json")).unwrap();
+        assert!(ProducerRegistry::open(dir.path().to_path_buf()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_flusher_survives_a_failed_flush_and_flushes_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        drop(reg.admit("p1", "k", true).await.unwrap());
+        reg.journal("p1", "k", &[("t".into(), 0, 1, 1)]).unwrap();
+        // A non-empty directory where the snapshot goes: every flush fails.
+        std::fs::create_dir_all(dir.path().join("producers.json/occupied")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let task = spawn_flusher(reg.clone(), Duration::from_millis(5), cancel.clone());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!task.is_finished(), "a failed flush must not stop the task");
+
+        std::fs::remove_dir_all(dir.path().join("producers.json")).unwrap();
+        reg.dirty.store(true, Ordering::Release);
+        cancel.cancel();
+        task.await.unwrap();
+        assert!(dir.path().join("producers.json").is_file());
+    }
 }

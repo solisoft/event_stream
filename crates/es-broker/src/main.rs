@@ -377,14 +377,17 @@ async fn main() -> Result<()> {
     raise_fd_limit();
 
     let handle = spawn(config).await?;
+    // Handlers before the "listening" lines, so that a supervisor (or a test)
+    // that signals the process as soon as it reads them gets a graceful
+    // shutdown rather than the default disposition's immediate exit.
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
     tracing::info!(addr = %handle.addr, scheme = handle.scheme, "broker listening");
     if let Some(bin_addr) = handle.binary_addr {
         tracing::info!(addr = %bin_addr, "broker binary protocol listening");
     }
 
     // Wait for SIGINT or SIGTERM.
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
     tokio::select! {
         _ = sigint.recv() => {
             tracing::info!("SIGINT received, shutting down");
@@ -412,6 +415,12 @@ mod duration_tests {
         assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
         assert_eq!(parse_duration("2d"), Ok(Duration::from_secs(172_800)));
         assert_eq!(parse_duration("0s"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_secret_argument_never_prints_its_value() {
+        let arg = super::secret_arg("hunter2-hunter2").unwrap();
+        assert_eq!(format!("{arg:?}"), "<redacted>");
     }
 
     #[test]
