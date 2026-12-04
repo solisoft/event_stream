@@ -25,6 +25,21 @@ fn timing_fast() -> Timing {
     }
 }
 
+/// For several nodes backed by a durable store. Every vote and term change is
+/// written atomically (file and directory fsyncs) before it is answered, so a
+/// vote round costs several fsyncs on each side. On a loaded CI disk that
+/// outlasts `timing_fast`'s 80 ms election timeout: candidates kept timing out
+/// and restarting, and no leader emerged (Bonfire #745). With fsync slowed to
+/// 200 ms (an LD_PRELOAD shim), these timeouts still elect a leader every time,
+/// and the test takes no longer than it did with `timing_fast`.
+fn timing_durable() -> Timing {
+    Timing {
+        election_min: Duration::from_millis(1000),
+        election_max: Duration::from_millis(2000),
+        heartbeat: Duration::from_millis(150),
+    }
+}
+
 async fn settle_leader_in_process(
     handles: &mut BTreeMap<NodeId, NodeHandle>,
     settle_for: Duration,
@@ -70,7 +85,7 @@ async fn three_node_in_process_elects_a_leader() -> Result<()> {
         handles.insert(id, spawn_node(id, peers, timing_fast()));
     }
 
-    let leader = settle_leader_in_process(&mut handles, Duration::from_secs(2)).await?;
+    let leader = await_leader_in_process(&mut handles, Duration::from_secs(10)).await?;
     assert!(
         leader.is_some(),
         "no leader elected within deadline; roles = {:?}",
@@ -470,8 +485,8 @@ async fn snapshot_sent_to_lagging_follower() -> Result<()> {
     let store_2: Arc<dyn es_broker::raft::RaftStore> =
         Arc::new(JsonStore::new(tmp.path().join("n2.json")));
 
-    let n1 = spawn_node_with_store(1, vec![2], timing_fast(), store_1.clone())?;
-    let n2 = spawn_node_with_store(2, vec![1], timing_fast(), store_2.clone())?;
+    let n1 = spawn_node_with_store(1, vec![2], timing_durable(), store_1.clone())?;
+    let n2 = spawn_node_with_store(2, vec![1], timing_durable(), store_2.clone())?;
 
     let mut handles: BTreeMap<NodeId, NodeHandle> = BTreeMap::new();
     handles.insert(1, n1);
@@ -559,8 +574,25 @@ async fn snapshot_sent_to_lagging_follower() -> Result<()> {
         drop(s);
     }
 
-    // Leader sends InstallSnapshot on next heartbeat.
-    pump_outbound(&mut handles, Instant::now() + Duration::from_millis(500)).await?;
+    // Leader sends InstallSnapshot on its next heartbeat. Pump until the
+    // follower has installed it, with a deadline rather than a fixed window: a
+    // slow runner (CI under coverage instrumentation) can need more than a few
+    // heartbeats.
+    let give_up = Instant::now() + Duration::from_secs(10);
+    loop {
+        pump_outbound(&mut handles, Instant::now() + Duration::from_millis(100)).await?;
+        let applied = {
+            let s = handles.get(&follower_id).unwrap().state.lock().await;
+            s.log.base_index == snap_index
+        };
+        let persisted = follower_store
+            .load_snapshot()?
+            .is_some_and(|snap| snap.last_index == snap_index);
+        let installed = applied && persisted;
+        if installed || Instant::now() >= give_up {
+            break;
+        }
+    }
 
     // Verify follower received and persisted the snapshot.
     let snap_loaded = follower_store.load_snapshot()?.unwrap();

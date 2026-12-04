@@ -21,10 +21,14 @@ fn free_addrs(n: usize) -> Vec<SocketAddr> {
 }
 
 async fn open_node(id: u32, addrs: &[SocketAddr], dir: &TempDir) -> Result<Arc<RaftPartition>> {
+    // Every vote, term change and entry is fsynced before it is answered. On a
+    // loaded CI disk a 200 ms election timeout let a follower time out while
+    // the leader was still persisting, so leadership flapped and writes never
+    // committed (Bonfire #745); these timeouts hold with fsync slowed to 120 ms.
     let timing = Timing {
-        election_min: Duration::from_millis(200),
-        election_max: Duration::from_millis(400),
-        heartbeat: Duration::from_millis(30),
+        election_min: Duration::from_millis(1000),
+        election_max: Duration::from_millis(2000),
+        heartbeat: Duration::from_millis(150),
     };
     let peers: Vec<u32> = (1..=addrs.len() as u32).filter(|p| *p != id).collect();
     let rp = RaftPartition::open(

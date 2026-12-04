@@ -813,21 +813,32 @@ async fn admin_run_retention_forces_deletion() -> Result<()> {
         "admin retention pass should have reaped sealed segments"
     );
 
-    // Metrics counter should reflect the deletion.
-    let body = client
-        .get(format!("{}/metrics", base))
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let line = body
-        .lines()
-        .find(|l| {
-            l.starts_with(r#"es_retention_segments_deleted_total{topic="force",partition="0"}"#)
-        })
-        .expect("retention deleted counter missing");
-    let deleted: u64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    // Metrics counter should reflect the deletion. The background reaper
+    // (every 150 ms here) can plan the same segments first: it unlinks them
+    // from the partition at once, so the count above has dropped, but counts
+    // them only after the grace period and the files' removal. The admin pass
+    // then finds nothing left and returns before that, so poll the counter.
+    let give_up = std::time::Instant::now() + Duration::from_secs(10);
+    let deleted = loop {
+        let body = client
+            .get(format!("{}/metrics", base))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let line = body
+            .lines()
+            .find(|l| {
+                l.starts_with(r#"es_retention_segments_deleted_total{topic="force",partition="0"}"#)
+            })
+            .expect("retention deleted counter missing");
+        let deleted: u64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+        if deleted > 0 || std::time::Instant::now() >= give_up {
+            break deleted;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(deleted > 0);
 
     handle.shutdown().await?;
