@@ -232,3 +232,91 @@ fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V1: &str = r#"{"type":"object","properties":{"id":{},"name":{}},"required":["id"]}"#;
+
+    fn register(store: &SchemaStore, subject: &str, kind: &str, schema: &str) -> Result<u32> {
+        store
+            .register(subject.into(), kind.into(), schema.into())
+            .map(|e| e.id)
+    }
+
+    #[test]
+    fn malformed_registrations_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SchemaStore::open(dir.path().to_path_buf()).unwrap();
+        let long = "s".repeat(201);
+        for (subject, kind, schema, why) in [
+            ("", "json_schema", V1, "1..=200"),
+            (long.as_str(), "json_schema", V1, "1..=200"),
+            ("a/b", "json_schema", V1, "may only contain"),
+            ("s", "xml", V1, "schema_type must be"),
+            ("s", "avro", "", "1..=512 KiB"),
+            ("s", "protobuf", "not json", "not valid JSON"),
+        ] {
+            let err = register(&store, subject, kind, schema).unwrap_err();
+            assert!(err.to_string().contains(why), "{subject:?}: {err}");
+        }
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn a_new_version_may_not_drop_a_property() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SchemaStore::open(dir.path().to_path_buf()).unwrap();
+        register(&store, "users", "json_schema", V1).unwrap();
+        let narrower = r#"{"type":"object","properties":{"id":{}},"required":["id"]}"#;
+        let err = register(&store, "users", "json_schema", narrower).unwrap_err();
+        assert!(err.to_string().contains("removes property 'name'"), "{err}");
+        // Other schema types are not checked.
+        register(&store, "users", "avro", r#"{"type":"record"}"#).unwrap();
+    }
+
+    #[test]
+    fn registered_schemas_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SchemaStore::open(dir.path().to_path_buf()).unwrap();
+        let first = register(&store, "users", "json_schema", V1).unwrap();
+        let second = register(&store, "orders", "avro", "{}").unwrap();
+        drop(store);
+
+        let store = SchemaStore::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(store.latest_version("users").unwrap().id, first);
+        assert_eq!(store.get(second).unwrap().subject, "orders");
+        // Ids keep counting from where they were.
+        let third = register(&store, "events", "avro", "{}").unwrap();
+        assert!(third > second);
+    }
+
+    #[test]
+    fn an_unreadable_registry_file_stops_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("schemas.json"), b"{not json").unwrap();
+        assert!(SchemaStore::open(dir.path().to_path_buf()).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("schemas.json")).unwrap();
+        assert!(SchemaStore::open(dir.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn a_registration_that_cannot_be_written_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SchemaStore::open(dir.path().to_path_buf()).unwrap();
+        let v1 = register(&store, "users", "json_schema", V1).unwrap();
+        // A non-empty directory where the file goes: the atomic rename fails.
+        std::fs::remove_file(dir.path().join("schemas.json")).unwrap();
+        std::fs::create_dir_all(dir.path().join("schemas.json/occupied")).unwrap();
+
+        assert!(register(&store, "users", "json_schema", V1).is_err());
+        assert!(register(&store, "fresh", "avro", "{}").is_err());
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.latest_version("users").unwrap().id, v1);
+        assert!(store.latest_version("fresh").is_none());
+    }
+}

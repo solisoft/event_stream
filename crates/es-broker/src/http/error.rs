@@ -155,3 +155,77 @@ impl IntoResponse for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(e: impl Into<AppError>) -> StatusCode {
+        e.into().status
+    }
+
+    #[test]
+    fn each_kind_of_failure_gets_its_status() {
+        assert_eq!(
+            status(DataError::NotFound("t".into())),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(GroupError::Limit("full".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(GroupError::Forbidden("no".into())),
+            StatusCode::FORBIDDEN
+        );
+        for (e, want) in [
+            (
+                anyhow::Error::from(GroupError::Invalid("bad".into())),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                anyhow::Error::from(GroupError::Forbidden("no".into())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                anyhow::Error::from(AdmitError::Forbidden("no".into())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                anyhow::Error::from(AdmitError::Limit("full".into())),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                anyhow::anyhow!("topic 't' already exists"),
+                StatusCode::CONFLICT,
+            ),
+            (
+                anyhow::anyhow!("topic 't' not found"),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                anyhow::anyhow!("partition 9 out of range"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let text = e.to_string();
+            assert_eq!(status(e), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_server_failure_shows_an_id_and_not_its_detail() {
+        let e = AppError::from(anyhow::anyhow!("disk").context("write /var/lib/es/topics/t"));
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            e.message.starts_with("internal error (id "),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("/var/lib"), "{}", e.message);
+
+        let e = AppError::from(std::io::Error::other("/secret/path: EIO"));
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!e.message.contains("/secret"), "{}", e.message);
+    }
+}

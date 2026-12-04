@@ -287,3 +287,88 @@ impl PartitionHandle {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both kinds of handle over the same calls: a plain partition and a
+    /// single-member Raft one, which elects itself.
+    async fn handles(dir: &std::path::Path) -> Vec<PartitionHandle> {
+        let plain = PartitionHandle::open(dir.join("plain"), 0, 1 << 20, 1, None).unwrap();
+        let cfg = RaftConfig {
+            node_id: 1,
+            raft_store_dir: dir.join("raft"),
+            timing: crate::raft_partition::test_timing(),
+            ..Default::default()
+        };
+        let raft =
+            PartitionHandle::open(dir.join("replicated"), 0, 1 << 20, 1, Some(&cfg)).unwrap();
+        vec![plain, raft]
+    }
+
+    #[test]
+    fn the_default_raft_config_is_a_lone_unbound_member() {
+        let cfg = RaftConfig::default();
+        assert!(cfg.peers.is_empty() && cfg.peer_addrs.is_empty());
+        assert!(cfg.bind.is_none() && cfg.shared_secret.is_none());
+        assert_eq!(cfg.snapshot_after_applies, 1024);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_kinds_of_partition_answer_alike() {
+        let dir = tempfile::tempdir().unwrap();
+        for h in handles(dir.path()).await {
+            assert!(h.append_batch(Vec::new()).await.unwrap().is_empty());
+            // A fresh Raft member needs an election before it takes writes.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let first = loop {
+                match h.append(Some(b"k"), b"v0").await {
+                    Ok(off) => break off,
+                    Err(e) if std::time::Instant::now() < deadline => {
+                        let _ = e;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("raft={}: {e:#}", h.is_raft()),
+                }
+            };
+            assert_eq!(first, 0);
+            assert_eq!(h.append(None, b"v1").await.unwrap(), 1);
+            assert_eq!(h.id(), 0);
+            assert_eq!(h.end_offset(), 2);
+
+            let (dtos, next, hwm) = h.read(0, 10, 1 << 20, false).await.unwrap();
+            assert_eq!((dtos.len(), next, hwm), (2, 2, 2));
+            assert_eq!(dtos[0].value, "v0");
+            let (raw, _, _) = h.read_records_raw(1, 10, 1 << 20).unwrap();
+            assert_eq!(raw[0].value, b"v1");
+            let (sync_dtos, _, _) = h.read_records(0, 1, 1 << 20, true).unwrap();
+            assert_eq!(sync_dtos.len(), 1);
+            assert_eq!(h.segments_snapshot().len(), h.segment_count() as usize);
+
+            // Neither kind has transport work to do outside a hub.
+            if !h.is_raft() {
+                h.connect_transport(RaftTransportConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    peer_addrs: BTreeMap::new(),
+                    shared_secret: None,
+                })
+                .await
+                .unwrap();
+                let hub = crate::raft::RaftHub::bind(
+                    1,
+                    "127.0.0.1:0".parse().unwrap(),
+                    BTreeMap::new(),
+                    Duration::from_secs(1),
+                    None,
+                )
+                .await
+                .unwrap();
+                h.attach_to_hub(&hub, "g").unwrap();
+                assert_eq!(hub.registered_groups(), 0);
+                hub.shutdown();
+            }
+            h.shutdown().await;
+        }
+    }
+}

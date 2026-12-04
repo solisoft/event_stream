@@ -1821,6 +1821,57 @@ async fn pipelined_client_runs_many_concurrent_produces() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipelined_client_consumes_over_gzip_and_reports_server_errors() -> Result<()> {
+    use es_broker::binary::{ClientOptions, PipelinedClient};
+    let tmp = TempDir::new()?;
+    let handle = boot_with_binary(&tmp, false).await?;
+    create_topic(&Client::new(), &handle.base_url(), "pipe", 1).await?;
+
+    let client = PipelinedClient::connect_with(
+        handle.binary_addr.unwrap(),
+        "",
+        ClientOptions {
+            gzip: true,
+            tls: None,
+        },
+    )
+    .await?;
+    assert!(client.gzip_enabled());
+    let records: Vec<WireProduceRecord> = (0..3)
+        .map(|i| WireProduceRecord {
+            key: None,
+            value: format!("v{i}").into_bytes(),
+            partition: Some(0),
+            sequence: None,
+        })
+        .collect();
+    client.produce("pipe", None, records).await?;
+    let r = client.consume("pipe", 0, 1, 10, 1 << 20).await?;
+    let values: Vec<&[u8]> = r.records.iter().map(|r| r.value.as_slice()).collect();
+    assert_eq!(values, vec![b"v1".as_slice(), b"v2"]);
+    assert_eq!((r.next_offset, r.high_watermark), (3, 3));
+
+    // The server's refusal comes back as an error, and the connection lives on.
+    let err = client
+        .consume("missing", 0, 0, 10, 1 << 20)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("server error"), "{err}");
+    assert_eq!(
+        client
+            .consume("pipe", 0, 0, 1, 1 << 20)
+            .await?
+            .records
+            .len(),
+        1
+    );
+
+    client.shutdown().await;
+    handle.shutdown().await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Consumer-group coordination
 // ---------------------------------------------------------------------------
