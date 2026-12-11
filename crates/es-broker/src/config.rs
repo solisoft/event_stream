@@ -80,6 +80,15 @@ pub struct Config {
     /// keeps it out of this struct's `Debug` output.
     pub raft_shared_secret: Option<crate::raft::SharedSecret>,
 
+    /// How often a cluster member sends its topic catalog to every peer, on
+    /// top of the send that follows each create and delete. Bounds how long a
+    /// member that was down takes to learn what changed meanwhile.
+    pub catalog_interval: Duration,
+    /// How long `POST /topics` on a cluster member waits for every partition
+    /// of the new topic to elect a leader (proof that a majority hosts it)
+    /// before undoing the creation and failing.
+    pub topic_create_timeout: Duration,
+
     /// Cold-storage directory for tiered storage. When set, sealed segments are
     /// offloaded here instead of being deleted by retention.
     pub cold_storage_dir: Option<PathBuf>,
@@ -205,6 +214,8 @@ impl Config {
             raft_bind: None,
             raft_peer_addrs: BTreeMap::new(),
             raft_shared_secret: None,
+            catalog_interval: Duration::from_secs(2),
+            topic_create_timeout: Duration::from_secs(10),
             cold_storage_dir: None,
         }
     }

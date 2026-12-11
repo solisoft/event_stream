@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{AuthMode, KeyStore};
+use crate::catalog::{Tombstone, Tombstones};
 use crate::config::Config;
 use crate::coord::GroupCoordinator;
 use crate::groups::GroupStore;
@@ -14,7 +15,7 @@ use crate::producers::ProducerRegistry;
 use crate::raft::RaftHub;
 use crate::schema::SchemaStore;
 use crate::tiered_storage::TieredStore;
-use crate::topic::{Topic, TopicConfig};
+use crate::topic::{new_topic_uid, Topic, TopicConfig};
 use es_protocol::TopicConfigPatch;
 
 /// How long a dropped Raft peer connection waits before redialing.
@@ -34,7 +35,26 @@ pub struct Broker {
     /// The shared Raft transport, once `start_raft` has bound it. `None` on a
     /// broker that is not a cluster member.
     raft_hub: Mutex<Option<Arc<RaftHub>>>,
+    /// Topics deleted on this member or reported deleted by a peer. See
+    /// [`crate::catalog`].
+    pub tombstones: Tombstones,
+    /// Wakes the catalog exchange to send at once after a create or delete.
+    pub catalog_changed: Arc<tokio::sync::Notify>,
 }
+
+/// `POST /topics` on a cluster member could not get the new topic onto a
+/// majority of members. Answered with 503: the request was fine, the cluster
+/// was not.
+#[derive(Debug)]
+pub struct NoQuorum(pub String);
+
+impl std::fmt::Display for NoQuorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoQuorum {}
 
 impl Broker {
     pub fn open(config: Config) -> Result<Arc<Self>> {
@@ -45,7 +65,12 @@ impl Broker {
             .with_context(|| format!("create dir {:?}", topics_root))?;
         sweep_leftover_dirs(&topics_root);
         sweep_leftover_dirs(&config.data_dir.join("raft"));
-        for f in ["api_keys.json", "schemas.json", "producers.json"] {
+        for f in [
+            "api_keys.json",
+            "schemas.json",
+            "producers.json",
+            crate::catalog::TOMBSTONES_FILE,
+        ] {
             sweep_tmp_files(&config.data_dir, f);
         }
 
@@ -81,6 +106,7 @@ impl Broker {
         let producers = ProducerRegistry::open(config.data_dir.clone())?;
         let coordinator = Arc::new(GroupCoordinator::new(config.coord_member_timeout));
         let schemas = SchemaStore::open(config.data_dir.clone())?;
+        let tombstones = Tombstones::open(&config.data_dir)?;
         let tiered_store: Option<Arc<dyn TieredStore>> =
             config.cold_storage_dir.as_ref().map(|dir| {
                 let store: Arc<dyn TieredStore> =
@@ -100,6 +126,8 @@ impl Broker {
             shutdown: CancellationToken::new(),
             background: Mutex::new(Vec::new()),
             raft_hub: Mutex::new(None),
+            tombstones,
+            catalog_changed: Arc::new(tokio::sync::Notify::new()),
         }))
     }
 
@@ -144,6 +172,11 @@ impl Broker {
         self.raft_hub.lock().unwrap().clone()
     }
 
+    /// A Raft member with peers: topics are kept the same on every member.
+    fn has_peers(&self) -> bool {
+        self.raft_hub().is_some() && !self.config.raft_peer_addrs.is_empty()
+    }
+
     /// Spawn the retention reaper, the compactor, and the producer-state flusher.
     /// Idempotent — calling twice is a programming error and panics.
     pub fn start_background(self: &Arc<Self>) {
@@ -175,6 +208,11 @@ impl Broker {
         guard.push(coord_expire);
         guard.push(group_flusher);
         guard.push(partition_flusher);
+        if let Some(hub) = self.raft_hub().filter(|_| self.has_peers()) {
+            let catalog = crate::catalog::spawn(self, &hub)
+                .expect("the catalog group is the first of its name on a fresh hub");
+            guard.push(catalog);
+        }
     }
 
     pub async fn shutdown_background(&self) {
@@ -188,21 +226,86 @@ impl Broker {
         }
     }
 
+    /// `POST /topics`: create a topic on this member, and on a cluster member
+    /// make sure a majority of the cluster hosts it before answering.
+    ///
+    /// Creating it here alone is not enough: a partition whose Raft group
+    /// exists on a minority campaigns forever. The catalog exchange (see
+    /// [`crate::catalog`]) takes the topic to every reachable peer; once every
+    /// partition has elected a leader, a majority hosts it. If that does not
+    /// happen within `topic_create_timeout`, the creation is undone — deleted
+    /// here, and through its tombstone on any peer that did learn it — and
+    /// the caller gets [`NoQuorum`] instead of a topic that can never commit.
+    ///
+    /// Returns whether the topic was created by this call. On a cluster
+    /// member, a topic of the same name and partition count that already
+    /// exists is not an error: a create sent to another member may have
+    /// reached this one first, and scripts that create each topic on every
+    /// member, as was once required, keep working.
+    pub async fn create_topic_in_cluster(
+        &self,
+        name: &str,
+        partitions: u32,
+        patch: Option<&TopicConfigPatch>,
+    ) -> Result<(Arc<Topic>, bool)> {
+        if !self.has_peers() {
+            return Ok((self.create_topic(name, partitions, patch)?, true));
+        }
+        if let Some(existing) = self.topic(name) {
+            if existing.partitions.len() as u32 == partitions {
+                return Ok((existing, false));
+            }
+            return Err(anyhow!(
+                "topic '{}' already exists with {} partitions",
+                name,
+                existing.partitions.len()
+            ));
+        }
+        let topic = self.create_topic(name, partitions, patch)?;
+        let timeout = self.config.topic_create_timeout;
+        if every_partition_has_a_leader(&topic, timeout).await {
+            return Ok((topic, true));
+        }
+        if let Err(e) = self.delete_topic(name).await {
+            tracing::warn!(topic = name, error = %e, "failed to undo a topic creation that reached no majority");
+        }
+        let members = self.config.raft_peer_addrs.len() + 1;
+        Err(NoQuorum(format!(
+            "topic '{name}' was not created: its partitions could not elect a leader within \
+             {timeout:?}, so a majority of the {members} members did not get it. Retry once a \
+             majority of members is up."
+        ))
+        .into())
+    }
+
     pub fn create_topic(
         &self,
         name: &str,
         partitions: u32,
         patch: Option<&TopicConfigPatch>,
     ) -> Result<Arc<Topic>> {
+        self.create_topic_with_uid(name, partitions, patch, new_topic_uid())
+    }
+
+    /// [`Self::create_topic`] under a given uid, as a topic learned from a
+    /// peer is created.
+    pub fn create_topic_with_uid(
+        &self,
+        name: &str,
+        partitions: u32,
+        patch: Option<&TopicConfigPatch>,
+        uid: u64,
+    ) -> Result<Arc<Topic>> {
         if self.topics.contains_key(name) {
             return Err(anyhow!("topic '{}' already exists", name));
         }
-        let topic = Topic::create(
+        let topic = Topic::create_with_uid(
             &topics_root(&self.config.data_dir),
             name,
             partitions,
             &self.config,
             patch,
+            uid,
         )?;
         // Topics are created while the broker is running, so a new one has to
         // join the transport now. Doing it at startup only would leave every
@@ -217,6 +320,7 @@ impl Broker {
             }
         }
         self.topics.insert(name.to_string(), topic.clone());
+        self.catalog_changed.notify_one();
         Ok(topic)
     }
 
@@ -248,6 +352,18 @@ impl Broker {
             .ok_or_else(|| anyhow!("topic '{}' not found", name))?;
         if let Some(hub) = self.raft_hub() {
             topic.detach_raft(&hub);
+        }
+        if self.has_peers() {
+            // Without it, the next catalog from a peer still holding the
+            // topic would bring it straight back.
+            let t = Tombstone {
+                name: name.to_string(),
+                uid: topic.uid(),
+            };
+            if let Err(e) = self.tombstones.record(t) {
+                tracing::warn!(topic = name, error = %e, "failed to persist the topic's tombstone");
+            }
+            self.catalog_changed.notify_one();
         }
         // Stop the Raft node and apply loops before touching their files. A
         // node loop left running wrote its state again a moment later —
@@ -318,6 +434,32 @@ impl Broker {
                 Err(e) => tracing::warn!(error = %e, "cold purge task failed"),
             }
         }
+    }
+}
+
+/// Wait until every Raft partition of `topic` knows a leader, or `timeout`.
+///
+/// A leader of a fresh group was elected by a majority of members, each of
+/// which hosts the topic: this is the proof that the topic has a quorum.
+async fn every_partition_has_a_leader(topic: &Topic, timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let mut all = true;
+        for p in topic.raft_partitions() {
+            if let crate::partition_handle::PartitionHandle::Raft(raft) = p {
+                if raft.raft_state().lock().await.leader_hint.is_none() {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 

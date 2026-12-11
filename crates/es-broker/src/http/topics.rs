@@ -26,9 +26,16 @@ pub async fn create(
     if !key.is_admin() {
         return Err(AppError::forbidden("create topic requires admin grant"));
     }
-    let topic = broker.create_topic(&req.name, req.partitions, req.config.as_ref())?;
+    let (topic, created) = broker
+        .create_topic_in_cluster(&req.name, req.partitions, req.config.as_ref())
+        .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
     Ok((
-        StatusCode::CREATED,
+        status,
         Json(TopicSummary {
             name: topic.name.clone(),
             partitions: topic.partitions.len() as u32,

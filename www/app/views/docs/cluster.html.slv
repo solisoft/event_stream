@@ -43,8 +43,10 @@ es-broker --data-dir /var/lib/es --bind 10.0.0.1:9000 --auth required \
   --raft-peer 2=10.0.0.2:6000</pre>
 </figure>
 <p>
-  Then create topics on every broker with the same name and partition count. Each partition elects a leader within a
-  few hundred milliseconds.
+  Then create topics on any one broker. The others learn the topic from it, and each partition elects a leader within a
+  few hundred milliseconds; <code>POST /topics</code> answers once that has happened. With a minority of brokers down
+  the topic is still created, and a broker that was down learns it when it is back. With a majority down the create
+  fails with 503 and leaves nothing behind. Deleting a topic on one broker deletes it on all of them.
 </p>
 <aside class="note">
   <p>Use an odd number of brokers</p>
@@ -155,5 +157,8 @@ es-broker --data-dir /var/lib/es --bind 10.0.0.1:9000 --auth required \
   <li><strong>Static membership.</strong> Adding or removing a broker means restarting every broker with the new peer list.</li>
   <li><strong>No linearizable reads.</strong> A follower serves what it has applied.</li>
   <li><strong>No pre-vote.</strong> A rejoining broker cannot win an election against a healthy leader, but its higher term can make the leader step down once.</li>
-  <li><strong>Topics are created per broker.</strong> Create each topic, with the same partition count, on every member.</li>
+  <li><strong>Topic config changes stay on the broker that made them.</strong> A topic reaches every member with the
+    config it was created with; apply a later <code>PUT /topics/:name/config</code> on every member.</li>
+  <li><strong>Upgrade every member together.</strong> Brokers exchange their topic lists over the Raft port, in a
+    message older versions do not know.</li>
 </ul>

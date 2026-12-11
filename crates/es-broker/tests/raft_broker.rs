@@ -424,3 +424,211 @@ async fn raft_status_is_for_admins_and_empty_on_a_plain_broker() -> Result<()> {
     handle.shutdown().await?;
     Ok(())
 }
+
+/// Member `id` (1-based) of a cluster whose Raft listeners are `addrs`.
+fn cluster_member(dir: &Path, addrs: &[SocketAddr], id: u32) -> Config {
+    let peers: BTreeMap<u32, SocketAddr> = addrs
+        .iter()
+        .enumerate()
+        .map(|(j, a)| (j as u32 + 1, *a))
+        .filter(|(j, _)| *j != id)
+        .collect();
+    let mut cfg = member_config(dir, id, addrs[id as usize - 1], peers);
+    cfg.catalog_interval = Duration::from_millis(200);
+    cfg
+}
+
+/// The topics `/raft` lists on a member, with whether this member knows who
+/// leads each partition.
+fn raft_topics(s: &RaftStatus) -> Vec<(String, bool)> {
+    let mut t: Vec<(String, bool)> = s
+        .partitions
+        .iter()
+        .map(|p| (p.topic.clone(), p.leader.is_some()))
+        .collect();
+    t.dedup();
+    t
+}
+
+fn led(topic: &str) -> Vec<(String, bool)> {
+    vec![(topic.to_string(), true)]
+}
+
+/// The lab failure: with member 1 off, a topic created on member 2 answered
+/// 201 but stayed on member 2 alone — a candidate whose term climbed forever,
+/// unknown to member 3 and, once member 1 was back, to member 1 as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_topic_created_with_a_member_down_reaches_every_member() -> Result<()> {
+    let http = Client::new();
+    let addrs = free_ports(3);
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new()).collect::<Result<_, _>>()?;
+    let two = spawn(cluster_member(dirs[1].path(), &addrs, 2)).await?;
+    let three = spawn(cluster_member(dirs[2].path(), &addrs, 3)).await?;
+
+    let r = http
+        .post(format!("{}/topics", two.base_url()))
+        .json(&CreateTopicRequest {
+            name: "resync-test".into(),
+            partitions: 1,
+            config: Some(TopicConfigPatch {
+                retention_ms: Some(60_000),
+                ..Default::default()
+            }),
+        })
+        .send()
+        .await?;
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await?);
+    // 201 means a majority has it: both live members know the leader already.
+    for h in [&two, &three] {
+        assert_eq!(
+            raft_topics(&raft_status(&http, &h.base_url()).await?),
+            led("resync-test")
+        );
+    }
+    let config: es_protocol::TopicConfigDto = http
+        .get(format!("{}/topics/resync-test/config", three.base_url()))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(config.retention_ms, Some(60_000), "learned with its config");
+
+    // Member 1 comes back and learns the topic it missed.
+    let one = spawn(cluster_member(dirs[0].path(), &addrs, 1)).await?;
+    let slow = Duration::from_secs(20);
+    let deadline = Instant::now() + slow;
+    loop {
+        let s = raft_status(&http, &one.base_url()).await?;
+        if raft_topics(&s) == led("resync-test") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "member 1 never learned the topic: {s:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Creating it again elsewhere, as the old instructions said to, is not an
+    // error; another partition count is.
+    let r = http
+        .post(format!("{}/topics", one.base_url()))
+        .json(&CreateTopicRequest {
+            name: "resync-test".into(),
+            partitions: 1,
+            config: None,
+        })
+        .send()
+        .await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = http
+        .post(format!("{}/topics", one.base_url()))
+        .json(&CreateTopicRequest {
+            name: "resync-test".into(),
+            partitions: 2,
+            config: None,
+        })
+        .send()
+        .await?;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+
+    // A delete reaches every member too, and does not come back from a
+    // member that still held the topic.
+    http.delete(format!("{}/topics/resync-test", three.base_url()))
+        .send()
+        .await?
+        .error_for_status()?;
+    for h in [&one, &two, &three] {
+        wait_for_status(&http, &h.base_url(), "deleted everywhere", |s| {
+            s.partitions.is_empty()
+        })
+        .await?;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for h in [&one, &two, &three] {
+        assert!(raft_status(&http, &h.base_url())
+            .await?
+            .partitions
+            .is_empty());
+    }
+
+    // The same name created again is a new topic, not the deleted one.
+    create_topic(&http, &one.base_url(), "resync-test", 1, None).await?;
+    for h in [&one, &two, &three] {
+        wait_for_status(&http, &h.base_url(), "recreated everywhere", |s| {
+            raft_topics(s) == led("resync-test")
+        })
+        .await?;
+    }
+
+    for h in [one, two, three] {
+        h.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// A topic only a minority can host would never elect a leader: the create
+/// fails, and leaves nothing behind for the majority to learn later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creating_a_topic_without_a_majority_fails_and_leaves_nothing() -> Result<()> {
+    let http = Client::new();
+    let addrs = free_ports(3);
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new()).collect::<Result<_, _>>()?;
+    let mut cfg = cluster_member(dirs[0].path(), &addrs, 1);
+    cfg.topic_create_timeout = Duration::from_secs(1);
+    let one = spawn(cfg).await?;
+
+    let r = http
+        .post(format!("{}/topics", one.base_url()))
+        .json(&CreateTopicRequest {
+            name: "orphan".into(),
+            partitions: 1,
+            config: None,
+        })
+        .send()
+        .await?;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.text().await?.contains("majority"));
+    let r = http
+        .get(format!("{}/topics/orphan", one.base_url()))
+        .send()
+        .await?;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // A second member arrives: there is a majority now, and the failed topic
+    // is not resurrected on it.
+    let two = spawn(cluster_member(dirs[1].path(), &addrs, 2)).await?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = http
+            .post(format!("{}/topics", two.base_url()))
+            .json(&CreateTopicRequest {
+                name: "probe".into(),
+                partitions: 1,
+                config: None,
+            })
+            .send()
+            .await?;
+        if r.status().is_success() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "members never met: {}",
+            r.status()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for h in [&one, &two] {
+        let s = raft_status(&http, &h.base_url()).await?;
+        assert_eq!(raft_topics(&s), led("probe"), "{s:?}");
+    }
+    create_topic(&http, &one.base_url(), "orphan", 1, None).await?;
+
+    for h in [one, two] {
+        h.shutdown().await?;
+    }
+    Ok(())
+}

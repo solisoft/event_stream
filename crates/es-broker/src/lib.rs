@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod binary;
 pub mod broker;
+pub mod catalog;
 pub mod compaction;
 pub mod config;
 pub mod coord;
