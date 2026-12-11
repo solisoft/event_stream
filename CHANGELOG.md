@@ -3,7 +3,7 @@
 What changed in each release of `es`, newest first. The same notes are on the docs site at
 `/docs/changelog`.
 
-## Unreleased
+## 0.3.0 — 2026-12-11
 
 - **A topic created on one cluster member reaches every member.** Topics used to be local to the
   broker that created them: created with a member down, a topic stayed on that broker alone, its
