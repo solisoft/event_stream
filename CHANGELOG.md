@@ -3,6 +3,19 @@
 What changed in each release of `es`, newest first. The same notes are on the docs site at
 `/docs/changelog`.
 
+## 0.3.1 — 2026-12-12
+
+- Recovery preserves records larger than the read window. Reads now report corruption instead of
+  skipping ahead to another segment.
+- Retention counts expired segments before applying the size limit. Concurrent compaction requests
+  on a partition run one at a time.
+- Producer deduplication survives a torn journal tail and repeated snapshot failures. Replaying the
+  maximum sequence returns the original offset.
+- Backups list topics in a stable order across filesystems. The workspace now requires serde_json
+  1.0.157 or newer.
+- The demo uses a temporary directory, checks the latest value of each key and leaves ./data intact.
+  The clean target also preserves ./data.
+
 ## 0.3.0 — 2026-12-11
 
 - **A topic created on one cluster member reaches every member.** Topics used to be local to the
