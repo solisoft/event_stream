@@ -160,7 +160,7 @@ pub async fn produce(
             let p = routed[i];
             let seq = r.sequence.unwrap_or_default();
             let outcome = match tentative.get(&p) {
-                Some(prev) if seq == prev + 1 => DedupeOutcome::Accept,
+                Some(prev) if prev.checked_add(1) == Some(seq) => DedupeOutcome::Accept,
                 Some(prev) => {
                     return Err(DataError::BadRequest(format!(
                         "producer '{}' partition {}: sequences within one request must be \

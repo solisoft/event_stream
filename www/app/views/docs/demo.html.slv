@@ -17,7 +17,7 @@
 </figure>
 <p>The script runs these steps and stops at the first failure. It ends with <code>DEMO OK</code>.</p>
 <ol class="steps">
-  <li><p><strong>Reset.</strong> Deletes <code>./data</code> so every run starts the same way.</p></li>
+  <li><p><strong>Prepare.</strong> Creates a temporary directory for this run and leaves <code>./data</code> untouched.</p></li>
   <li><p><strong>Build.</strong> Compiles the workspace in release mode.</p></li>
   <li><p><strong>Start the broker</strong> with <code>--segment-bytes 1024</code>, a deliberately tiny segment size, and waits for <code>/healthz</code>.</p></li>
   <li><p><strong>Produce 200 records</strong> into <code>orders</code>, two partitions. The small segments make several rolls per partition visible in <code>es topic describe</code>.</p></li>

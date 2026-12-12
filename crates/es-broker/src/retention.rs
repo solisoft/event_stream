@@ -164,60 +164,38 @@ fn plan_victims(partition: &Partition, config: &TopicConfig) -> Vec<Arc<Segment>
     if snapshot.len() <= 1 {
         return Vec::new();
     }
-    let active_base = snapshot.last().unwrap().base_offset;
-    let sealed: Vec<&Arc<Segment>> = snapshot
-        .iter()
-        .filter(|s| s.base_offset < active_base)
-        .collect();
-    if sealed.is_empty() {
-        return Vec::new();
-    }
-
-    let mut victims: Vec<u64> = Vec::new();
-    let now = now_ms();
-
-    // Time-based.
-    if let Some(retention_ms) = config.retention_ms {
-        let cutoff = now.saturating_sub(retention_ms as i64);
-        for s in &sealed {
-            let max_ts = s.max_timestamp_ms.load(Ordering::Acquire);
-            // i64::MIN means "no records observed" — skip; the segment is effectively empty.
-            if max_ts != i64::MIN && max_ts < cutoff {
-                victims.push(s.base_offset);
-            }
-        }
-    }
-
-    // Size-based: walk oldest-first, mark until under budget.
-    if let Some(retention_bytes) = config.retention_bytes {
-        let total: u64 = snapshot
+    let (active, sealed) = snapshot.split_last().unwrap();
+    let cutoff = config
+        .retention_ms
+        .map(|ms| i128::from(now_ms()) - i128::from(ms));
+    // Timestamps can arrive out of order. Account for all time-based
+    // removals before deciding how many more bytes must go.
+    let expired = |s: &Segment| {
+        cutoff.is_some_and(|limit| {
+            s.size_bytes.load(Ordering::Acquire) != 0
+                && i128::from(s.max_timestamp_ms.load(Ordering::Acquire)) < limit
+        })
+    };
+    let mut over = config.retention_bytes.map_or(0, |budget| {
+        let retained = sealed
             .iter()
+            .filter(|s| !expired(s))
             .map(|s| s.size_bytes.load(Ordering::Acquire))
-            .sum();
-        if total > retention_bytes {
-            let mut over = total - retention_bytes;
-            for s in &sealed {
-                if victims.contains(&s.base_offset) {
-                    let sz = s.size_bytes.load(Ordering::Acquire);
-                    over = over.saturating_sub(sz);
-                    continue;
-                }
-                if over == 0 {
-                    break;
-                }
-                let sz = s.size_bytes.load(Ordering::Acquire);
-                victims.push(s.base_offset);
-                over = over.saturating_sub(sz);
+            .sum::<u64>()
+            + active.size_bytes.load(Ordering::Acquire);
+        retained.saturating_sub(budget)
+    });
+    let mut victims = Vec::new();
+    for segment in sealed {
+        if !expired(segment) {
+            if over == 0 {
+                continue;
             }
+            over = over.saturating_sub(segment.size_bytes.load(Ordering::Acquire));
         }
+        victims.push(segment.clone());
     }
-
-    // `sealed` is in offset order with unique bases; keep that order.
-    sealed
-        .into_iter()
-        .filter(|s| victims.contains(&s.base_offset))
-        .cloned()
-        .collect()
+    victims
 }
 
 fn now_ms() -> i64 {
@@ -233,6 +211,30 @@ mod tests {
     use crate::partition::{AppendRecord, Durability};
     use crate::storage::record::Record;
     use crate::topic::CleanupPolicy;
+
+    #[test]
+    fn time_victims_count_towards_the_size_budget_even_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::open(dir.path().into(), 0, 40, 1).unwrap();
+        let records = [i64::MAX, 1, 2].map(|ts| AppendRecord {
+            timestamp_ms: Some(ts),
+            ..AppendRecord::new(None, vec![1; 8])
+        });
+        p.append_batch(&records, Durability::Policy).unwrap();
+        let mut config = TopicConfig {
+            retention_ms: Some(60_000),
+            retention_bytes: Some(80),
+            cleanup_policy: CleanupPolicy::CompactDelete,
+            segment_bytes: 40,
+            tombstone_retention_ms: 0,
+        };
+        let victims = plan_victims(&p, &config);
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].base_offset, 1);
+        config.retention_ms = Some(u64::MAX);
+        config.retention_bytes = None;
+        assert!(plan_victims(&p, &config).is_empty());
+    }
 
     /// Bonfire #708: the reaper plans, then awaits its offload; compaction
     /// merges the sealed segments into one that reuses the lowest victim's

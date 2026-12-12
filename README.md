@@ -11,9 +11,10 @@ Built to be read in an afternoon, not to scale a production stream.
 make demo
 ```
 
-Builds the workspace in release mode, boots the broker, creates topics, produces
-through HTTP, demonstrates segment rolls, retention deletion, log compaction, and
-group offset persistence across a broker restart. Ends with `DEMO OK`.
+Builds the workspace in release mode, boots the broker in a temporary directory,
+creates topics and produces records over HTTP. The demo shows segment rolls,
+retention, compaction and group offset persistence across a broker restart.
+It ends with `DEMO OK`.
 
 Drive it yourself in two terminals:
 
@@ -67,8 +68,8 @@ The broker grew through five hardening phases on top of the original "basic" bui
 Since then: Raft replication across brokers, consumer-group coordination, schema
 registry, tiered storage, and a security and performance audit (see below).
 
-**Test totals: 158 passing** across the workspace, plus an ignored throughput bench
-(`cargo test --release --test bench -- --ignored --nocapture`).
+Run the workspace tests with `make test`. Run the throughput bench separately
+with `cargo test --release --test bench -- --ignored --nocapture`.
 
 ## Defaults worth knowing
 

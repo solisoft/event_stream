@@ -75,6 +75,7 @@ pub struct Partition {
     pub start_offset: AtomicU64,
     pub segments: ArcSwap<Vec<Arc<Segment>>>,
     appender: Mutex<SegmentAppender>,
+    pub(crate) compaction_lock: Mutex<()>,
 
     /// Cumulative counters used by the `/metrics` endpoint.
     pub retention_segments_deleted_total: AtomicU64,
@@ -123,6 +124,7 @@ impl Partition {
             start_offset: AtomicU64::new(start),
             segments: ArcSwap::from_pointee(recovered.segments),
             appender: Mutex::new(recovered.appender),
+            compaction_lock: Mutex::new(()),
             retention_segments_deleted_total: AtomicU64::new(0),
             retention_bytes_reclaimed_total: AtomicU64::new(0),
             compaction_runs_total: AtomicU64::new(0),
@@ -288,10 +290,8 @@ impl Partition {
                     idx.push(*rel, *pos);
                 }
             }
-            if batch.min_ts != i64::MAX {
-                active.observe_timestamp(batch.min_ts);
-                active.observe_timestamp(batch.max_ts);
-            }
+            active.observe_timestamp(batch.min_ts);
+            active.observe_timestamp(batch.max_ts);
         }
         self.next_offset.store(batch.next, Ordering::Release);
         let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -639,6 +639,21 @@ pub(crate) fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corruption_during_a_read_cannot_skip_a_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Partition::open(dir.path().into(), 0, 40, 1).unwrap();
+        let record = AppendRecord::new(None, vec![7; 8]);
+        p.append_batch(&[record.clone(), record], Durability::Policy)
+            .unwrap();
+        let path = &p.segments_snapshot()[0].log_path;
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[30] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        assert!(p.read_records_raw(0, 10, 1024).is_err());
+        assert_eq!(p.read_records_raw(1, 10, 1024).unwrap().0[0].offset, 1);
+    }
 
     #[test]
     fn batch_append_assigns_contiguous_offsets_and_rolls() {

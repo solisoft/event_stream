@@ -139,6 +139,14 @@ pub(crate) fn compact_partition(
     partition: &Partition,
     config: &TopicConfig,
 ) -> Result<Option<CompactionReport>> {
+    // Admin and periodic passes share temp paths and a recovery marker.
+    let _pass = partition
+        .compaction_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if partition.dir.join(COMPACTION_MARKER).try_exists()? {
+        return Err(anyhow!("unfinished compaction requires recovery"));
+    }
     let snapshot = partition.segments_snapshot();
     if snapshot.len() < 2 {
         return Ok(None);
@@ -153,7 +161,7 @@ pub(crate) fn compact_partition(
         return Ok(None);
     }
     let lowest_base = sealed[0].base_offset;
-    let tombstone_cutoff = now_ms().saturating_sub(config.tombstone_retention_ms as i64);
+    let tombstone_cutoff = i128::from(now_ms()) - i128::from(config.tombstone_retention_ms);
 
     // Pass 1: newest offset per key.
     let mut latest: HashMap<Vec<u8>, Latest> = HashMap::new();
@@ -165,7 +173,7 @@ pub(crate) fn compact_partition(
             match r.key {
                 None => keyless += 1,
                 Some(k) => {
-                    let drop = r.value.is_empty() && r.timestamp_ms < tombstone_cutoff;
+                    let drop = r.value.is_empty() && i128::from(r.timestamp_ms) < tombstone_cutoff;
                     match latest.get_mut(&k) {
                         Some(l) if l.offset > r.offset => {}
                         Some(l) => {

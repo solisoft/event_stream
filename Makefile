@@ -6,7 +6,7 @@ build:
 run-broker: build
 	./target/release/es-broker --data-dir ./data --bind 127.0.0.1:9000
 
-demo: build
+demo:
 	./scripts/demo.sh
 
 test:
@@ -25,8 +25,7 @@ check:
 lint: fmt check
 
 audit:
-	cargo deny check bans licenses sources
+	cargo deny check advisories bans licenses sources
 
 clean:
-	rm -rf ./data
 	cargo clean

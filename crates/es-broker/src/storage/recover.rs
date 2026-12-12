@@ -325,7 +325,7 @@ fn scan_sealed_trusted(log_path: &Path, index_path: &Path, base: u64) -> Option<
         // record; thin them in memory so old segments stop costing 16 bytes
         // of RAM per record too. The file is left as it is.
         entries: thin_index(entries),
-        next_offset: last.offset + 1,
+        next_offset: last.offset.checked_add(1)?,
         valid_bytes: size,
         damaged: false,
         index_trusted: true,
@@ -384,7 +384,9 @@ fn scan_full(log_path: &PathBuf, base_offset: u64) -> io::Result<SegmentScan> {
                     entries.push((r.offset.saturating_sub(base_offset), pos_before));
                     last_index_pos = Some(pos_before);
                 }
-                next_offset = r.offset + 1;
+                next_offset = r.offset.checked_add(1).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "record offset overflow")
+                })?;
                 valid_bytes = c.position();
                 min_ts = min_ts.min(r.timestamp_ms);
                 max_ts = max_ts.max(r.timestamp_ms);
@@ -422,6 +424,21 @@ mod tests {
         }
         std::fs::write(dir.join(segment_log_name(base)), &bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn recovery_preserves_records_larger_than_the_read_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(segment_log_name(0));
+        let mut bytes = Vec::new();
+        encode_record(&mut bytes, 0, 10, None, &vec![7; READ_WINDOW_BYTES + 1]);
+        encode_record(&mut bytes, 1, 11, None, b"tail");
+        std::fs::write(&path, &bytes).unwrap();
+        for _ in 0..2 {
+            let recovered = recover_partition(dir.path()).unwrap();
+            assert_eq!(recovered.next_offset, 2);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

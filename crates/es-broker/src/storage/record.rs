@@ -5,7 +5,7 @@ use thiserror::Error;
 /// One event record as it lives on disk.
 ///
 /// Wire format (big-endian):
-///   record_len   u32   bytes of everything below (excluding itself and the CRC trailer)
+///   record_len   u32   bytes of everything below (including the CRC trailer, excluding itself)
 ///   offset       u64
 ///   timestamp_ms i64
 ///   key_len      i32   -1 means null
@@ -94,7 +94,11 @@ pub fn read_record<R: Read + Seek>(reader: &mut R) -> Result<Record, RecordDecod
     match reader.read_exact(&mut len_buf) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(RecordDecodeError::Eof);
+            if reader.stream_position()? == at {
+                return Err(RecordDecodeError::Eof);
+            }
+            reader.seek(SeekFrom::Start(at))?;
+            return Err(RecordDecodeError::Truncated { at });
         }
         Err(e) => return Err(e.into()),
     }
@@ -296,6 +300,18 @@ mod tests {
             decode_record(&buf[used..buf.len() - 1], used as u64),
             Err(RecordDecodeError::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn partial_length_is_not_clean_eof() {
+        for n in 1..4 {
+            let mut cur = std::io::Cursor::new(vec![0; n]);
+            assert!(matches!(
+                read_record(&mut cur),
+                Err(RecordDecodeError::Truncated { at: 0 })
+            ));
+            assert_eq!(cur.position(), 0);
+        }
     }
 
     #[test]

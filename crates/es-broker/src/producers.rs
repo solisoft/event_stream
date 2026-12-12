@@ -87,7 +87,7 @@ impl ProducerState {
             // sequence is accepted: a client may resume after its own restart.
             return DedupeOutcome::Accept;
         };
-        if sequence == w.last_seen.saturating_add(1) {
+        if w.last_seen.checked_add(1) == Some(sequence) {
             return DedupeOutcome::Accept;
         }
         if sequence > w.last_seen {
@@ -259,12 +259,25 @@ impl ProducerRegistry {
             Err(e) => return Err(e.into()),
         };
         let mut n = 0usize;
-        for line in std::io::BufReader::new(f).lines() {
-            let Ok(line) = line else { break };
-            // A torn last line is the only kind there can be.
-            let Ok(e) = serde_json::from_str::<JournalEntry>(&line) else {
+        let mut reader = std::io::BufReader::new(f);
+        let mut line = Vec::new();
+        let mut valid = 0;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
                 break;
-            };
+            }
+            if !line.ends_with(b"\n") {
+                // Appending after a torn tail would hide every later entry
+                // from the next replay. Only newline-terminated writes commit.
+                let file = std::fs::OpenOptions::new().write(true).open(path)?;
+                file.set_len(valid)?;
+                file.sync_data()?;
+                break;
+            }
+            let e: JournalEntry = serde_json::from_slice(&line)
+                .with_context(|| format!("invalid producer journal {path:?} at byte {valid}"))?;
+            valid += line.len() as u64;
             let slot = self.state.entry(e.p.clone()).or_insert_with(|| {
                 *self.per_owner.entry(e.o.clone()).or_insert(0) += 1;
                 Arc::new(Mutex::new(ProducerState {
@@ -350,7 +363,15 @@ impl ProducerRegistry {
                 slot
             }
         };
-        let mut guard = slot.lock_owned().await;
+        let mut guard = slot.clone().lock_owned().await;
+        // A revoke or expiry may have removed this slot while we waited.
+        if !self
+            .state
+            .get(producer_id)
+            .is_some_and(|s| Arc::ptr_eq(&s, &slot))
+        {
+            return Err(unavailable());
+        }
         if guard.owner.is_empty() && may_claim {
             // State persisted before ownership existed: first key to use it
             // after the upgrade claims it.
@@ -430,10 +451,21 @@ impl ProducerRegistry {
     }
 
     pub async fn revoke(&self, producer_id: &str) -> Result<()> {
-        let Some((_, slot)) = self.state.remove(producer_id) else {
+        let slot = self
+            .state
+            .get(producer_id)
+            .map(|s| s.clone())
+            .ok_or_else(|| anyhow!("producer '{}' not found", producer_id))?;
+        let guard = slot.lock().await;
+        if self
+            .state
+            .remove_if(producer_id, |_, live| Arc::ptr_eq(live, &slot))
+            .is_none()
+        {
             return Err(anyhow!("producer '{}' not found", producer_id));
         };
-        let owner = slot.lock().await.owner.clone();
+        let owner = guard.owner.clone();
+        drop(guard);
         if let Some(mut c) = self.per_owner.get_mut(&owner) {
             *c = c.saturating_sub(1);
         }
@@ -467,7 +499,7 @@ impl ProducerRegistry {
 
     /// Forget producers idle longer than `max_idle`.
     pub async fn expire(&self, max_idle: Duration) -> usize {
-        let cutoff = now_ms().saturating_sub(max_idle.as_millis() as i64);
+        let cutoff = i128::from(now_ms()) - max_idle.as_millis() as i128;
         let slots: Vec<(String, Slot)> = self
             .state
             .iter()
@@ -476,10 +508,13 @@ impl ProducerRegistry {
         let mut removed = 0;
         for (id, slot) in slots {
             let g = slot.lock().await;
-            if g.last_used_ms < cutoff {
+            if i128::from(g.last_used_ms) < cutoff {
                 let owner = g.owner.clone();
-                drop(g);
-                if self.state.remove(&id).is_some() {
+                if self
+                    .state
+                    .remove_if(&id, |_, live| Arc::ptr_eq(live, &slot))
+                    .is_some()
+                {
                     removed += 1;
                     if let Some(mut c) = self.per_owner.get_mut(&owner) {
                         *c = c.saturating_sub(1);
@@ -503,6 +538,19 @@ impl ProducerRegistry {
     pub async fn flush(&self) -> Result<()> {
         let _guard = self.flush_lock.lock().await;
         self.dirty.store(false, Ordering::Release);
+        let result = self.flush_inner().await;
+        if result.is_err() {
+            self.dirty.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    async fn flush_inner(&self) -> Result<()> {
+        // After a crash or failed flush the old journal may still be the only
+        // durable copy of some entries. Snapshot it before reusing its path.
+        if rotated(&self.journal_path).try_exists()? {
+            self.snapshot().await?;
+        }
         {
             let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
             *j = None;
@@ -510,6 +558,10 @@ impl ProducerRegistry {
                 std::fs::rename(&self.journal_path, rotated(&self.journal_path))?;
             }
         }
+        self.snapshot().await
+    }
+
+    async fn snapshot(&self) -> Result<()> {
         let slots: Vec<(String, Slot)> = self
             .state
             .iter()
@@ -708,6 +760,16 @@ mod tests {
     }
 
     #[test]
+    fn replay_at_max_sequence_is_a_duplicate() {
+        let mut st = ProducerState::default();
+        st.record("t", 0, i64::MAX, 42);
+        assert_eq!(
+            st.check("t", 0, i64::MAX),
+            DedupeOutcome::Duplicate { prev_offset: 42 }
+        );
+    }
+
+    #[test]
     fn a_sequence_older_than_the_window_is_too_low() {
         let mut st = ProducerState::default();
         for s in 0..(WINDOW as i64 + 10) {
@@ -788,6 +850,13 @@ mod tests {
         .unwrap();
         let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
         assert_eq!(reg.list().await.len(), 2);
+        reg.journal("j", "k", &[("t".into(), 0, 2, 22)]).unwrap();
+        drop(reg);
+        let reg = ProducerRegistry::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reg.admit("j", "k", true).await.unwrap().check("t", 0, 2),
+            DedupeOutcome::Duplicate { prev_offset: 22 }
+        );
 
         let g = reg.admit("legacy", "first", true).await.unwrap();
         // The last sequence is still recognised without a recent window.
@@ -811,6 +880,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("producers.json")).unwrap();
         assert!(ProducerRegistry::open(dir.path().to_path_buf()).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_flush_preserves_both_journals_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProducerRegistry::open(dir.path().into()).unwrap();
+        std::fs::create_dir(dir.path().join("producers.json")).unwrap();
+        for seq in 1..=2 {
+            reg.admit("p", "k", true)
+                .await
+                .unwrap()
+                .record("t", 0, seq, seq as u64);
+            reg.journal("p", "k", &[("t".into(), 0, seq, seq as u64)])
+                .unwrap();
+            assert!(reg.flush().await.is_err());
+            assert!(reg.dirty.load(Ordering::Acquire));
+        }
+        drop(reg);
+        std::fs::remove_dir(dir.path().join("producers.json")).unwrap();
+        let reg = ProducerRegistry::open(dir.path().into()).unwrap();
+        reg.flush().await.unwrap();
+        drop(reg);
+        let reg = ProducerRegistry::open(dir.path().into()).unwrap();
+        let g = reg.admit("p", "k", true).await.unwrap();
+        for seq in 1..=2 {
+            assert_eq!(
+                g.check("t", 0, seq),
+                DedupeOutcome::Duplicate {
+                    prev_offset: seq as u64
+                }
+            );
+        }
     }
 
     #[tokio::test]

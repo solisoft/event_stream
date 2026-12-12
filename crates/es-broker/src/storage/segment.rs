@@ -110,29 +110,25 @@ impl<'a> RecordCursor<'a> {
         if self.pos >= self.limit {
             return Ok(None);
         }
-        let mut refilled = false;
-        loop {
-            match decode_record(self.buffered(), self.pos) {
-                Ok((rec, n)) => {
-                    self.pos += n as u64;
-                    return Ok(Some(rec));
-                }
-                Err(RecordDecodeError::Truncated { .. }) | Err(RecordDecodeError::Eof)
-                    if !refilled =>
-                {
-                    let need = peek_record_len(self.buffered(), self.pos)?.unwrap_or(4);
-                    if self.pos + need as u64 > self.limit {
-                        return Err(RecordDecodeError::Truncated { at: self.pos });
-                    }
-                    self.refill(need)?;
-                    refilled = true;
-                }
-                Err(RecordDecodeError::Eof) => {
-                    return Err(RecordDecodeError::Truncated { at: self.pos })
-                }
-                Err(e) => return Err(e),
+        // A fresh window may reveal a length larger than the window itself.
+        // Fetch the prefix first, then size the second read from that prefix.
+        if self.buffered().len() < 4 {
+            self.refill(4)?;
+        }
+        let truncated = || RecordDecodeError::Truncated { at: self.pos };
+        let need = peek_record_len(self.buffered(), self.pos)?.ok_or_else(truncated)?;
+        if need as u64 > self.limit - self.pos {
+            return Err(truncated());
+        }
+        if self.buffered().len() < need {
+            self.refill(need)?;
+            if self.buffered().len() < need {
+                return Err(RecordDecodeError::Truncated { at: self.pos });
             }
         }
+        let (record, n) = decode_record(self.buffered(), self.pos)?;
+        self.pos += n as u64;
+        Ok(Some(record))
     }
 }
 
@@ -255,8 +251,9 @@ impl Segment {
                 Ok(None) => break,
                 Err(RecordDecodeError::Io(e)) => return Err(e),
                 Err(e) => {
-                    tracing::warn!(segment = ?self.log_path, error = %e, "unreadable record; stopping read");
-                    break;
+                    // An empty result tells the partition to skip to the next
+                    // segment. Never advance a consumer past unreadable data.
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
             };
             if r.offset >= high_watermark {
