@@ -3,6 +3,18 @@
 What changed in each release of `es`, newest first. The same notes are on the docs site at
 `/docs/changelog`.
 
+## 0.3.0 — 2026-12-11
+
+- **A topic created on one cluster member reaches every member.** Topics used to be local to the
+  broker that created them: created with a member down, a topic stayed on that broker alone, its
+  partitions campaigning forever, and the member that came back never learned of it. Members now
+  exchange their topic lists over the Raft transport, after every create and delete and every two
+  seconds; a member creates what it lacks and deletes what a peer has deleted. `POST /topics` on a
+  cluster member answers 201 once every partition has a leader, and 503 — undoing the creation —
+  when no majority can be reached within 10 seconds. Creating an existing topic with the same
+  partition count on a cluster member answers 200, so scripts that create each topic on every
+  member keep working. Upgrade every member together: older brokers do not know the new message.
+
 ## 0.2.3 — 2026-12-04
 
 Dependency fixes and tests; no change in behaviour, except for a graceful shutdown on an early signal.

@@ -18,6 +18,7 @@ pub const TAG_APPEND_ENTRIES: u8 = 0x03;
 pub const TAG_APPEND_ENTRIES_RESP: u8 = 0x04;
 pub const TAG_INSTALL_SNAPSHOT: u8 = 0x05;
 pub const TAG_INSTALL_SNAPSHOT_RESP: u8 = 0x06;
+pub const TAG_CATALOG: u8 = 0x10;
 
 /// Node identifier, hand-assigned via `--raft-node-id`.
 pub type NodeId = u32;
@@ -106,6 +107,16 @@ pub struct InstallSnapshotResp {
     pub installed_index: LogIndex,
 }
 
+/// Not a Raft RPC: the topics a broker hosts and the ones it has deleted,
+/// sent to every peer on the reserved group [`crate::catalog::CATALOG_GROUP`].
+/// It rides the Raft transport because that is the one authenticated channel
+/// between members; `data` is the catalog's own encoding.
+#[derive(Debug, Clone)]
+pub struct Catalog {
+    pub sender: NodeId,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub term: Term,
@@ -121,6 +132,7 @@ pub enum Message {
     AppendEntriesResp(AppendEntriesResp),
     InstallSnapshot(InstallSnapshot),
     InstallSnapshotResp(InstallSnapshotResp),
+    Catalog(Catalog),
 }
 
 impl Message {
@@ -132,6 +144,8 @@ impl Message {
             Self::AppendEntriesResp(m) => m.term,
             Self::InstallSnapshot(m) => m.term,
             Self::InstallSnapshotResp(m) => m.term,
+            // Outside any group's terms; never handed to a Raft node.
+            Self::Catalog(_) => 0,
         }
     }
 
@@ -150,6 +164,7 @@ impl Message {
             Self::AppendEntriesResp(m) => m.responder_id,
             Self::InstallSnapshot(m) => m.leader_id,
             Self::InstallSnapshotResp(m) => m.responder_id,
+            Self::Catalog(m) => m.sender,
         }
     }
 
@@ -209,6 +224,12 @@ impl Message {
                 buf.extend_from_slice(&m.responder_id.to_be_bytes());
                 buf.extend_from_slice(&m.next_offset.to_be_bytes());
                 buf.extend_from_slice(&m.installed_index.to_be_bytes());
+            }
+            Self::Catalog(m) => {
+                buf.push(TAG_CATALOG);
+                buf.extend_from_slice(&m.sender.to_be_bytes());
+                buf.extend_from_slice(&(m.data.len() as u32).to_be_bytes());
+                buf.extend_from_slice(&m.data);
             }
         }
         buf
@@ -294,6 +315,12 @@ impl Message {
                 next_offset: r.u64()?,
                 installed_index: r.u64()?,
             })),
+            TAG_CATALOG => {
+                let sender = r.u32()?;
+                let len = r.u32()? as usize;
+                let data = r.bytes(len)?;
+                Ok(Self::Catalog(Catalog { sender, data }))
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown raft tag {:#x}", other),
@@ -372,6 +399,21 @@ mod tests {
                 assert_eq!(v.last_log_index, 100);
                 assert_eq!(v.last_log_term, 6);
             }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn catalog_roundtrip() {
+        let m = Message::Catalog(Catalog {
+            sender: 3,
+            data: b"{}".to_vec(),
+        });
+        let back = Message::decode(&m.encode()).unwrap();
+        assert_eq!(back.sender(), 3);
+        assert_eq!(back.term(), 0);
+        match back {
+            Message::Catalog(c) => assert_eq!(c.data, b"{}"),
             _ => panic!("wrong variant"),
         }
     }

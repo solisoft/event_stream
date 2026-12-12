@@ -40,6 +40,9 @@ impl AppError {
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, msg)
     }
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, msg)
+    }
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::TOO_MANY_REQUESTS, msg)
     }
@@ -108,6 +111,9 @@ impl From<anyhow::Error> for AppError {
                 GroupError::Forbidden(m) => Self::forbidden(m.clone()),
                 GroupError::Invalid(m) | GroupError::Limit(m) => Self::bad_request(m.clone()),
             };
+        }
+        if let Some(n) = e.downcast_ref::<crate::broker::NoQuorum>() {
+            return Self::unavailable(n.to_string());
         }
         if let Some(a) = e.downcast_ref::<AdmitError>() {
             return match a {
@@ -206,6 +212,10 @@ mod tests {
             (
                 anyhow::anyhow!("partition 9 out of range"),
                 StatusCode::BAD_REQUEST,
+            ),
+            (
+                anyhow::Error::from(crate::broker::NoQuorum("no majority".into())),
+                StatusCode::SERVICE_UNAVAILABLE,
             ),
         ] {
             let text = e.to_string();

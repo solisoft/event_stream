@@ -257,11 +257,11 @@ fn discover_files(
 
     // Discover topics and segments
     if topics_root.is_dir() {
-        for topic_entry in fs::read_dir(&topics_root)
+        // Sorted: `read_dir` answers in the filesystem's order (alphabetical
+        // on btrfs, a hash on ext4), and an archive should not depend on it.
+        for topic_path in sorted_entries(&topics_root)
             .with_context(|| format!("read topics dir {:?}", topics_root))?
         {
-            let topic_entry = topic_entry?;
-            let topic_path = topic_entry.path();
             if !topic_path.is_dir() {
                 continue;
             }
@@ -285,9 +285,7 @@ fn discover_files(
             }
 
             // Partition directories
-            for part_entry in fs::read_dir(&topic_path)? {
-                let part_entry = part_entry?;
-                let part_path = part_entry.path();
+            for part_path in sorted_entries(&topic_path)? {
                 if !part_path.is_dir() {
                     continue;
                 }
@@ -324,11 +322,9 @@ fn discover_files(
 
     // Group offsets
     if groups_root.is_dir() {
-        for entry in fs::read_dir(&groups_root)
+        for path in sorted_entries(&groups_root)
             .with_context(|| format!("read groups dir {:?}", groups_root))?
         {
-            let entry = entry?;
-            let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
                 metadata_files.push(path);
             }
@@ -634,6 +630,15 @@ fn read_record<R: Read + Seek>(reader: &mut R) -> Result<Record, RecordErr> {
         _key: key,
         _value: value,
     })
+}
+
+/// A directory's entries, by name.
+fn sorted_entries(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
 }
 
 #[cfg(test)]

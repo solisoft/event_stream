@@ -5,6 +5,20 @@
   <code>CHANGELOG.md</code> at the root of the repository.
 </p>
 
+<h2 id="v0-3-0">0.3.0 <small>2026-12-11</small></h2>
+<p>Topics are cluster-wide. Brokers of 0.3.0 and of earlier releases cannot talk to each other: upgrade every
+member of a cluster together.</p>
+<ul>
+  <li>A topic created on one cluster member reaches every member, including one that was down at the time
+    and comes back later. Members exchange their topic lists over the Raft transport after every create and
+    delete and every two seconds; a member creates what it lacks and deletes what a peer deleted.</li>
+  <li><code>POST /topics</code> on a cluster member answers 201 once every partition has a leader, and 503,
+    with the creation undone, when no majority answers within 10 seconds. It used to answer 201 for a topic
+    that could never elect a leader.</li>
+  <li>Creating a topic that already exists with the same partition count answers 200 on a cluster member,
+    so scripts that create each topic on every member keep working.</li>
+</ul>
+
 <h2 id="v0-2-3">0.2.3 <small>2026-12-04</small></h2>
 <p>Dependency fixes and tests; no change in behaviour, except for a graceful shutdown on an early signal.</p>
 <ul>

@@ -140,6 +140,20 @@ impl PersistedTopicConfig {
         }
     }
 
+    fn to_patch(&self) -> TopicConfigPatch {
+        TopicConfigPatch {
+            retention_ms: self.retention_ms,
+            retention_bytes: self.retention_bytes,
+            cleanup_policy: self
+                .cleanup_policy
+                .as_deref()
+                .and_then(CleanupPolicy::from_str_opt)
+                .map(CleanupPolicy::to_dto),
+            segment_bytes: self.segment_bytes,
+            tombstone_retention_ms: self.tombstone_retention_ms,
+        }
+    }
+
     fn merge_patch(&mut self, patch: &TopicConfigPatch) {
         if let Some(v) = patch.retention_ms {
             self.retention_ms = Some(v);
@@ -229,6 +243,19 @@ struct TopicMeta {
     partitions: u32,
     #[serde(default)]
     config: PersistedTopicConfig,
+    /// Which creation of this name the directory holds; see [`Topic::uid`].
+    /// Absent (0) in topics written before it existed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    uid: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// A fresh, non-zero topic uid.
+pub fn new_topic_uid() -> u64 {
+    rand::random::<u64>().max(1)
 }
 
 pub struct Topic {
@@ -242,6 +269,7 @@ pub struct Topic {
     pub bytes_consumed_total: AtomicU64,
     meta_path: PathBuf,
     persisted: std::sync::Mutex<PersistedTopicConfig>,
+    uid: AtomicU64,
 }
 
 impl Topic {
@@ -251,6 +279,19 @@ impl Topic {
         partitions: u32,
         broker: &Config,
         patch: Option<&TopicConfigPatch>,
+    ) -> Result<Arc<Self>> {
+        Self::create_with_uid(root, name, partitions, broker, patch, new_topic_uid())
+    }
+
+    /// [`Self::create`] under a given uid: the one a peer created it with,
+    /// when this broker learns the topic from the cluster catalog.
+    pub fn create_with_uid(
+        root: &Path,
+        name: &str,
+        partitions: u32,
+        broker: &Config,
+        patch: Option<&TopicConfigPatch>,
+        uid: u64,
     ) -> Result<Arc<Self>> {
         if partitions == 0 {
             return Err(anyhow!("topic must have at least 1 partition"));
@@ -279,6 +320,7 @@ impl Topic {
         let meta = TopicMeta {
             partitions,
             config: persisted.clone(),
+            uid,
         };
 
         // Build the whole directory under a staging name and rename it into
@@ -332,6 +374,7 @@ impl Topic {
             bytes_consumed_total: AtomicU64::new(0),
             meta_path,
             persisted: std::sync::Mutex::new(persisted),
+            uid: AtomicU64::new(uid),
         }))
     }
 
@@ -408,11 +451,44 @@ impl Topic {
             bytes_consumed_total: AtomicU64::new(0),
             meta_path,
             persisted: std::sync::Mutex::new(meta.config),
+            uid: AtomicU64::new(meta.uid),
         }))
     }
 
     pub fn resolved_config(&self) -> Arc<TopicConfig> {
         self.config.load_full()
+    }
+
+    /// Which creation of this name this is. Random per `POST /topics`, and
+    /// carried to every member with the topic, so a member can tell "the topic
+    /// that was deleted" from "a new topic created since under the same name".
+    /// 0 for a topic created before uids existed.
+    pub fn uid(&self) -> u64 {
+        self.uid.load(Ordering::Relaxed)
+    }
+
+    /// The config overrides this topic was given, as a patch: what a peer
+    /// needs to create the same topic.
+    pub fn config_patch(&self) -> TopicConfigPatch {
+        self.persisted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_patch()
+    }
+
+    /// Adopt `uid` and persist it. Two members that created the same name
+    /// concurrently hold two uids for one Raft group; both settle on the
+    /// lower, so a later delete names the topic every member holds.
+    pub fn set_uid(&self, uid: u64) -> Result<()> {
+        let guard = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = TopicMeta {
+            partitions: self.partitions.len() as u32,
+            config: guard.clone(),
+            uid,
+        };
+        write_json_atomic(&self.meta_path, &meta)?;
+        self.uid.store(uid, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn update_config(
@@ -430,6 +506,7 @@ impl Topic {
         let meta = TopicMeta {
             partitions: self.partitions.len() as u32,
             config: new_persisted.clone(),
+            uid: self.uid(),
         };
         write_json_atomic(&self.meta_path, &meta)?;
         *guard = new_persisted;

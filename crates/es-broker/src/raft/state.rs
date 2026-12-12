@@ -366,6 +366,8 @@ impl RaftState {
             Message::AppendEntriesResp(aer) => self.handle_append_entries_resp(aer),
             Message::InstallSnapshot(is) => self.handle_install_snapshot(is, progress),
             Message::InstallSnapshotResp(isr) => self.handle_install_snapshot_resp(isr),
+            // Broker metadata on its own group; a partition never sees one.
+            Message::Catalog(_) => Vec::new(),
         };
 
         if stepped_down
