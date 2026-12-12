@@ -42,7 +42,7 @@ env:
   # La version contre laquelle le site est vérifié. Une CI qui vérifie le site
   # avec un autre interpréteur que la production n'a pas vérifié la production :
   # l'écart avec le serveur est signalé plus bas.
-  SOLI_VERSION: "2.12.0"
+  SOLI_VERSION: "3.3.2"
 
 jobs:
   # Runners GitHub et pas le runner maison de grc : ce dépôt est public, les
